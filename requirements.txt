@@ -1,12 +1,10 @@
-# Training and export (float_runtime). Install a CUDA build of torch for GPU training:
-# https://pytorch.org/get-started/locally/  (export runs fine on CPU)
-torch
-transformers>=4.48   # ModernBERT support
-peft
-numpy
-onnx                 # export_foundation: writes and checks the foundation graph
-onnxruntime          # export_foundation --check-adapter: runs the graph against PyTorch
-# only for --hf-dataset
-datasets
-# only for --config <file>.yaml
+# Install the CUDA-enabled torch build appropriate for your GPU if training on GPU.
+torch>=2.6,<3
+transformers==4.56.0
+peft==0.18.0
+accelerate==1.12.0
+numpy>=1.26,<3
+safetensors>=0.4
+sentencepiece
 pyyaml
+# Optional: pip install datasets, only when using --hf-dataset.

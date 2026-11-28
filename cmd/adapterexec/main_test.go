@@ -13,7 +13,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/crypto"
 
-	"github.com/telegraphprotocol/telegraph-wasm-baseline/pkg/adapterbuild"
 	"github.com/telegraphprotocol/telegraph-wasm-baseline/pkg/wasm/remote"
 	wasmrt "github.com/telegraphprotocol/telegraph-wasm-baseline/pkg/wasm/runtime"
 )
@@ -24,33 +23,38 @@ const fixtures = "../../float_runtime/testdata"
 // handler, and returns the server and the identity a node would send.
 func tinyExecutor(t *testing.T) (*httptest.Server, remote.BatchIdentity) {
 	t.Helper()
-	fnd, err := adapterbuild.LoadFoundationFile(filepath.Join(fixtures, "tiny_foundation.json"))
-	if err != nil {
-		t.Skipf("fixture: %v", err)
-	}
-	engine := filepath.Join(fixtures, "foundation_engine.wasm")
-	eh, _, err := wasmrt.SHA256File(engine)
-	if err != nil {
-		t.Skipf("fixture: %v", err)
-	}
-	t.Setenv("FOUNDATION_MODEL_PATH", filepath.Join(fixtures, "tiny_foundation.onnx"))
-	t.Setenv("FOUNDATION_MODEL_HASH", fnd.FoundationHash)
-	t.Setenv("FOUNDATION_ENGINE_WASM_PATH", engine)
-	t.Setenv("FOUNDATION_ENGINE_WASM_HASH", eh)
-	pkgPath := filepath.Join(fixtures, "tiny_judgment.safetensors")
-	pkg, err := os.ReadFile(pkgPath)
-	if err != nil {
-		t.Skipf("fixture: %v", err)
-	}
-	rt, err := load(context.Background(), pkgPath)
+	base := "../../pkg/wasm/testdata/lora"
+	manifest := filepath.Join(base, "tiny_foundation/foundation.json")
+	mh, _, err := wasmrt.SHA256File(manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { rt.Close(context.Background()); rt.Foundation().Close(context.Background()) })
+	engine := filepath.Join(base, "foundation_engine.wasm")
+	eh, _, err := wasmrt.SHA256File(engine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := wasmrt.LoadFoundation(context.Background(), wasmrt.FoundationConfig{
+		ModelPath: manifest, ModelHash: mh, EnginePath: engine, EngineHash: eh,
+		Version: "tiny-v3", Lanes: 1, MemoryMiB: 256,
+		TokenizerSH: "8bfb874b90f3b3ea9481289bf351eef77462f0935f526ea107f53789708cc5d4",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := os.ReadFile(filepath.Join(base, "tiny_judgment.safetensors"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := wasmrt.NewLoRARuntime(context.Background(), f, pkg, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rt.Close(context.Background()); f.Close(context.Background()) })
 	srv := httptest.NewServer(handler(rt))
 	t.Cleanup(srv.Close)
-	return srv, remote.BatchIdentity{FoundationHash: fnd.FoundationHash,
-		AdapterHash: hex.EncodeToString(crypto.Keccak256(pkg)), TokenizerHash: fnd.TokenizerHash}
+	return srv, remote.BatchIdentity{FoundationHash: f.Hash(),
+		AdapterHash: hex.EncodeToString(crypto.Keccak256(pkg)), TokenizerHash: f.TokenizerHash()}
 }
 
 // The node's own client gets one bit-exact score per item and the identity echo.

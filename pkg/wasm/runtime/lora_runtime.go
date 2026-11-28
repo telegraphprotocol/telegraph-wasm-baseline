@@ -13,8 +13,8 @@ import (
 // the scoring surface the scorers use (ScoreTokens, MaxTokens, Meta,
 // MemoryBytes, Close), so the scorers, the gate and the competition do not
 // care which one serves an intent. It holds the Foundation and its validated
-// safetensors delta package; the engine keeps the adapter's tensors per instance, loaded
-// on first use there.
+// safetensors delta package; the shared environment keeps the adapter's tensors resident
+// (bounded cache; reloaded from this package after an eviction or an environment rebuild).
 type LoRARuntime struct {
 	f       *Foundation
 	adapter *LoRAAdapter
@@ -25,7 +25,7 @@ type LoRARuntime struct {
 }
 
 // NewLoRARuntime validates pkg against f (every rule of ParseLoRAAdapter,
-// with the intent's class) and loads it into one engine instance, so a
+// with the intent's class) and loads it into the shared environment, so a
 // package the engine refuses fails here, not at the first score. wantClass
 // "" accepts either class.
 func NewLoRARuntime(ctx context.Context, f *Foundation, pkg []byte, wantClass string) (*LoRARuntime, error) {
@@ -37,23 +37,14 @@ func NewLoRARuntime(ctx context.Context, f *Foundation, pkg []byte, wantClass st
 		return nil, fmt.Errorf("wasm/runtime: lora adapter: %w", err)
 	}
 	rt := &LoRARuntime{f: f, adapter: a, hash: hex.EncodeToString(crypto.Keccak256(pkg))}
-	inst, err := f.acquire(ctx)
+	env, err := f.liveEnv()
 	if err != nil {
 		return nil, fmt.Errorf("wasm/runtime: foundation: %w", err)
 	}
-	limit := FloatScoreTimeout()
-	callCtx, cancel := context.WithTimeout(ctx, limit)
-	defer cancel()
-	lerr := f.guard(ctx, callCtx, limit, inst, fnLoadAdapter, func() error {
-		_, err := inst.ensureAdapter(callCtx, f, rt)
-		if err != nil && inst.mod.IsClosed() {
-			inst.kill()
-		}
-		return err
-	})
-	if lerr != nil {
-		return nil, fmt.Errorf("wasm/runtime: lora adapter: %w", lerr)
+	if _, err := f.acquireAdapter(ctx, env, rt); err != nil {
+		return nil, fmt.Errorf("wasm/runtime: lora adapter: %w", err)
 	}
+	f.releaseAdapter(env, rt)
 	return rt, nil
 }
 
@@ -79,33 +70,30 @@ func (r *LoRARuntime) MaxTokens() int {
 	return r.adapter.Header.MaxTokens
 }
 
-// MemoryBytes is what this adapter adds to the resident foundation: the
-// package itself, the engine's padded copy of its tensors (R_MAX/rank times
-// the deltas) and the per-score clone of them. The foundation's own memory is
+// MemoryBytes is what this adapter adds to the resident foundation: the package itself
+// (kept for reloads) and the engine's padded resident copy. The foundation's own memory is
 // accounted once, by the budget, not per adapter.
 func (r *LoRARuntime) MemoryBytes() uint64 {
-	if r == nil {
+	if r == nil || r.adapter == nil {
 		return 0
 	}
-	pad := uint64(1)
-	if rk := r.adapter.Header.Rank; rk > 0 && r.f.spec.RMax > rk {
-		pad = uint64((r.f.spec.RMax + rk - 1) / rk)
-	}
-	delta := uint64(r.adapter.DeltaBytes)
-	return uint64(len(r.adapter.Raw)) + 2*pad*delta
+	return uint64(len(r.adapter.Raw)) + r.GuestBytes()
 }
 
 // GuestBytes is what the adapter holds in an engine instance while resident:
 // its tensors zero-padded to R_MAX (the per-score clone is transient).
 func (r *LoRARuntime) GuestBytes() uint64 {
-	if r == nil {
+	if r == nil || r.adapter == nil {
 		return 0
 	}
-	pad := uint64(1)
-	if rk := r.adapter.Header.Rank; rk > 0 && r.f.spec.RMax > rk {
-		pad = uint64((r.f.spec.RMax + rk - 1) / rk)
+	sp := r.f.spec
+	var n uint64
+	for _, t := range r.adapter.Header.TargetModules {
+		d := sp.Targets[t]
+		n += uint64(sp.NumLayers) * uint64(d[0]+d[1]) * uint64(sp.RMax)
 	}
-	return pad * uint64(r.adapter.DeltaBytes)
+	n += uint64(sp.HiddenSize*sp.HeadClasses + sp.HeadClasses + 1)
+	return 4 * n
 }
 
 // Identity is everything a score of this adapter is a function of besides
@@ -143,7 +131,7 @@ func (r *LoRARuntime) ScoreTokens(ctx context.Context, ids []int64) (ModelScore,
 	return r.f.score(ctx, r, ids)
 }
 
-// Close unloads the adapter from every engine instance. Idempotent.
+// Close unloads the adapter from the shared environment. Idempotent.
 func (r *LoRARuntime) Close(ctx context.Context) error {
 	if r == nil {
 		return nil

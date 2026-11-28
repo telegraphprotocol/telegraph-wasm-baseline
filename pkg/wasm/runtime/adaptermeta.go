@@ -47,7 +47,7 @@ type AdapterMeta struct {
 	ABIVersion int    `json:"abi_version"`
 	Class      string `json:"class,omitempty"` // "judgment" | "hybrid" | "comparator"
 	Tool       string `json:"tool,omitempty"`  // builder that wrote the section, informational
-	// Runtime names the model runtime of a model adapter: LoRAABI ("lora-v1");
+	// Runtime names the model runtime of a model adapter: LoRAABI ("lora-v2");
 	// "onnx_f32" named the retired full-model runtime and is refused. Absent on
 	// comparator modules.
 	Runtime string `json:"runtime,omitempty"`

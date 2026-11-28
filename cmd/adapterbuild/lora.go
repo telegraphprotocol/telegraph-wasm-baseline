@@ -50,10 +50,11 @@ func runLoRA(args []string, stdout, stderr io.Writer) int {
 	trainingRecord := fs.String("training-record", "", "training record JSON that must equal the one embedded in the package")
 	requireTraining := fs.Bool("require-training-record", false, "refuse unless the package embeds a record whose children are exactly the children --intent serves")
 	families := fs.String("families", "", "comma-separated OTHER installed family intents, for --require-training-record")
-	modelPath := fs.String("foundation-onnx", "", "the foundation graph: load the package on it and score the default input twice")
+	score := fs.Bool("score", false, "load the released foundation and score twice (requires --engine)")
+	modelPath := fs.String("foundation-onnx", "", "enable loading and repeat scoring (use the same foundation.json path)")
 	enginePath := fs.String("engine", "", "the foundation engine wasm (with --foundation-onnx)")
 	engineHash := fs.String("engine-hash", "", "sha256 the engine must have (default: computed)")
-	input := fs.String("input", "", "input JSON {\"input_ids\": [...]} to score (default: a 10-token ModernBERT input)")
+	input := fs.String("input", "", "input JSON {\"input_ids\": [...]} to score (default: a short MiniCheck smoke input)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -75,6 +76,9 @@ func runLoRA(args []string, stdout, stderr io.Writer) int {
 		if ids, _, err = adapterbuild.ReadInput(*input); err != nil {
 			return fail(err)
 		}
+	}
+	if *score {
+		*modelPath = *foundation
 	}
 	start := time.Now()
 	art, man, err := adapterbuild.CheckLoRA(context.Background(), adapterbuild.LoRAReq{

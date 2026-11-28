@@ -1,16 +1,15 @@
 package runtime
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"runtime"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,187 +17,190 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
-	"github.com/tetratelabs/wazero"
-	"github.com/tetratelabs/wazero/api"
-	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
-	"github.com/tetratelabs/wazero/sys"
+
+	"github.com/telegraphprotocol/telegraph-wasm-baseline/pkg/perftrace"
+	"github.com/telegraphprotocol/telegraph-wasm-baseline/pkg/wasm/wasmbin"
 )
 
-// The shared Foundation Model: ONE immutable ONNX graph (base weights as
-// initializers, LoRA branches and reward head as graph inputs) run by ONE
-// engine module (a WASI reactor built from the kit's float_runtime/engine),
-// loaded once per validator at startup and shared by every Evaluator adapter
-// and every score. An adapter is a safetensors delta package (lora_adapter.go) fed
-// into the graph at score time; the foundation is never mutated.
+// The shared Foundation Model: ONE frozen F32 graph (MiniCheck-DeBERTa-v3-Large, LoRA
+// branches and the 2-class scoring head as graph inputs) in ONE persistent full-WASM
+// environment (foundation_env.go) per validator process: one resident weight set, shared by
+// every Evaluator adapter and every score, scored by `Lanes` engine threads over that one
+// weight set. An adapter is a lora-v2 safetensors delta package (lora_adapter.go) loaded into
+// the environment's bounded resident cache; the foundation is never mutated or copied.
 //
-// Engine ABI (FoundationABIVersion = 2; every function takes/returns i32
-// unless noted):
+// This is the sole Evaluator execution path: there is no pool of full model copies, no other
+// runtime and no native inference. A missing or invalid artifact refuses to start; a failed
+// score is an error under the existing retry rules, never a score from somewhere else.
 //
-//	telegraph_abi() -> 2
-//	tg_alloc(len) -> ptr / tg_free(ptr, len)   host copies in and out
-//	load_foundation(ptr, len) -> 0 | <0        once per instance
-//	foundation_spec() -> len                   JSON FoundationSpec in the message buffer
-//	load_adapter(ptr, len) -> handle>0 | <0    the safetensors delta package, re-validated in the guest
-//	score(handle, ids_ptr, n) -> i64           f32 bits in 0..2^32, or <0
-//	unload_adapter(handle) -> 0 | <0
-//	message_ptr() / message_len()              the last error text or the spec JSON
-//
-// Host: a fixed WASI host (no FS, no
-// args, fixed clocks and random source, capped stdio), the same memory cap,
-// and the per-score deadline (ADAPTER_SCORE_TIMEOUT, enforced per
-// FOUNDATION_INTERRUPT). Scores are serialised
-// per instance; FOUNDATION_POOL_SIZE instances exist per process (unset:
-// DefaultPoolSize, 1 off Linux).
+// Engine ABI 3 (engines/foundation): a wasm32-wasip1-threads command importing one shared
+// memory (env.memory) and the tg host protocol; see foundation_env.go.
 const (
-	FoundationABIVersion = 2
+	FoundationABIVersion = 3
 
-	// Env: the Foundation Model files and their pinned hashes. Both hashes
-	// are required when the path is set; a mismatch refuses to start.
+	// Env: the pinned foundation. FOUNDATION_MODEL_PATH is the foundation manifest
+	// (foundation.json, written by tools/minicheck/export_foundation.py) and
+	// FOUNDATION_MODEL_HASH its sha256: the foundation identity F every adapter names. The
+	// manifest pins the graph and weights files (sha256), the base model revision and the
+	// tokenizer; every file is checked before anything loads.
 	FoundationModelPathEnv    = "FOUNDATION_MODEL_PATH"
 	FoundationModelHashEnv    = "FOUNDATION_MODEL_HASH"
 	FoundationModelVersionEnv = "FOUNDATION_MODEL_VERSION"
 	FoundationEngineWasmEnv   = "FOUNDATION_ENGINE_WASM_PATH"
 	FoundationEngineHashEnv   = "FOUNDATION_ENGINE_WASM_HASH"
-	// FoundationPoolSizeEnv is how many engine instances (workers) hold the
-	// foundation. Every instance is a FULL copy of the graph in its own
-	// linear memory (wazero gives each instance its own memory; there is no
-	// read-only sharing of one module memory between instances), so RAM
-	// grows with this number, never with the adapter count. 1 is the serial
-	// baseline. Unset: DefaultPoolSize (CPU count and available memory).
-	FoundationPoolSizeEnv = "FOUNDATION_POOL_SIZE"
-	// DefaultFoundationPool is the serial baseline and the fallback when the
-	// machine's memory cannot be read.
-	DefaultFoundationPool = 1
-	MaxFoundationPool     = 8
-	// FoundationInstanceBytes is what one loaded instance of the real
-	// foundation costs (measured: 1.8 GB RSS for the 599 MB ModernBERT-base
-	// graph with adapters loaded and scoring); DefaultPoolSize sizes by it.
-	FoundationInstanceBytes = int64(2) << 30
+	// FoundationLanesEnv is how many engine threads score at once over the one resident
+	// weight set (batch 1 each; a score's bits do not depend on it). Unset: DefaultLanes,
+	// one per physical core this process may run on.
+	FoundationLanesEnv = "FOUNDATION_LANES"
+	// FoundationMemoryEnv caps the environment's shared linear memory (MiB, default
+	// DefaultFoundationMemoryMiB, at most the wasm32 4 GiB).
+	FoundationMemoryEnv = "FOUNDATION_MEMORY_MIB"
+	MaxFoundationLanes  = 16
+	// DefaultFoundationMemoryMiB is the environment's memory cap: the MiniCheck weights are
+	// 1.62 GiB, the parsed plan and per-lane workspaces ~0.6 GiB, the adapter cache bounded
+	// by FOUNDATION_DELTA_CACHE_BYTES.
+	DefaultFoundationMemoryMiB = 3584
 
-	// The bounded delta cache: how many Evaluator adapters one instance keeps
-	// loaded in the guest at once, and their padded bytes. Past either bound
-	// the least recently scored delta is evicted (unload_adapter), logged, and
-	// reloaded from its validated package on its next score. A delta is never
-	// retained past the bound.
+	// The bounded resident adapter cache: how many Evaluator adapters the environment keeps
+	// loaded at once, and their bytes. Past either bound the least recently scored adapter
+	// not in use is unloaded, logged, and reloaded from its validated package on its next
+	// score.
 	FoundationDeltaCacheMaxEnv   = "FOUNDATION_DELTA_CACHE_MAX"
-	// FoundationInterruptEnv picks how the per-score deadline is enforced:
-	// "watchdog" (default) times the call from the host and abandons it past
-	// the deadline; "loop" compiles wazero's termination check into every guest
-	// loop, which stops the call in place but makes every score ~4x slower.
-	// Scores are bit-identical either way.
-	FoundationInterruptEnv = "FOUNDATION_INTERRUPT"
-	InterruptWatchdog      = "watchdog"
-	InterruptLoop          = "loop"
-
 	FoundationDeltaCacheBytesEnv = "FOUNDATION_DELTA_CACHE_BYTES"
 	DefaultDeltaCacheMax         = 16
 	DefaultDeltaCacheBytes       = int64(512) << 20
-	foundationStdioCap           = 16 << 10
-	foundationMaxModelSize       = int64(hardFoundationBytes)
-	// hardFoundationBytes bounds the graph file: it is copied into guest
-	// memory and parsed there, so it must fit the memory cap twice over.
-	hardFoundationBytes = 1 << 30
+
+	// FoundationManifestFormat is the manifest format this node reads.
+	FoundationManifestFormat = "tg-foundation-v3"
+	// FoundationLoadTimeout bounds the engine's load (parse + optimize, measured ~9 s for
+	// MiniCheck on one core).
+	FoundationLoadTimeout = 10 * time.Minute
+
+	foundationStdioCap      = 16 << 10
+	foundationMaxGraphBytes = int64(256) << 20
+	foundationMaxManifest   = int64(64) << 10
 )
 
-// FoundationMemoryLimitPages bounds one engine instance's linear memory, the
-// 3 GiB (FloatMemoryLimitPages): the spike measured 1.8 GB for the
-// 599 MB ModernBERT-base foundation with two adapters loaded and scoring.
-const FoundationMemoryLimitPages = FloatMemoryLimitPages
+// Retired operational settings: the per-instance pool and the watchdog/loop interrupt
+// modes do not exist in the shared environment. Setting one refuses to start rather than
+// being silently ignored.
+var retiredFoundationEnv = map[string]string{
+	"FOUNDATION_POOL_SIZE": "the foundation is one shared environment; set " + FoundationLanesEnv + " (scoring threads over the one weight set)",
+	"FOUNDATION_INTERRUPT": "cancellation is always in-guest (cancel word + epoch deadline)",
+}
 
-var (
-	fnABI            = "telegraph_abi"
-	fnTgAlloc        = "tg_alloc"
-	fnTgFree         = "tg_free"
-	fnLoadFoundation = "load_foundation"
-	fnFoundationSpec = "foundation_spec"
-	fnLoadAdapter    = "load_adapter"
-	fnScore          = "score"
-	fnUnloadAdapter  = "unload_adapter"
-	fnMessagePtr     = "message_ptr"
-	fnMessageLen     = "message_len"
-)
-
-// foundationExports is every export the engine must have.
-var foundationExports = []string{fnABI, fnTgAlloc, fnTgFree, fnLoadFoundation, fnFoundationSpec, fnLoadAdapter, fnScore, fnUnloadAdapter, fnMessagePtr, fnMessageLen}
-
-// ErrFoundationMismatch marks a configured file whose sha256 is not the
-// configured one. The node refuses to start on it.
+// ErrFoundationMismatch marks a configured file whose sha256 is not the configured one. The
+// node refuses to start on it.
 var ErrFoundationMismatch = errors.New("foundation file hash mismatch")
 
 // FoundationConfig locates the Foundation Model and its engine.
 type FoundationConfig struct {
-	ModelPath   string
-	ModelHash   string // sha256, lowercase hex
+	ModelPath   string // the foundation manifest
+	ModelHash   string // its sha256, lowercase hex (F)
 	Version     string
 	EnginePath  string
 	EngineHash  string // sha256, lowercase hex
-	PoolSize    int
-	TokenizerSH string // the node's pinned tokenizer digest (tokenizer.ModernBERTSHA256 by default)
-	// DeltaCacheMax / DeltaCacheBytes bound the per-instance delta cache
-	// (0 = the defaults).
+	Lanes       int
+	TokenizerSH string // the node's pinned tokenizer digest; must equal the manifest's
+	// DeltaCacheMax / DeltaCacheBytes bound the resident adapter cache (0 = the defaults).
 	DeltaCacheMax   int
 	DeltaCacheBytes int64
-	// MemoryLimitPages caps one instance's linear memory (0 =
-	// FoundationMemoryLimitPages). The whole cap is committed up front per
-	// instance (wazero reserves it so memory.grow never copies), so it is
-	// also what a worker costs the OS; tests with the stub foundation use a
-	// small one.
-	MemoryLimitPages uint32
-	// LoopInterrupt selects FOUNDATION_INTERRUPT=loop (false = watchdog).
-	LoopInterrupt bool
+	// MemoryMiB caps the environment's shared memory (0 = DefaultFoundationMemoryMiB).
+	MemoryMiB int
 }
 
-// DefaultPoolSize is the worker count when FOUNDATION_POOL_SIZE is unset:
-//
-//	clamp(min(cpus/4, (availableBytes - 2 GiB) / FoundationInstanceBytes), 1, MaxFoundationPool)
-//
-// so a worker has a few cores to itself and its own full copy of the
-// foundation fits with headroom; unknown memory (0) means 1.
-func DefaultPoolSize(cpus int, availableBytes int64) int {
-	if availableBytes <= 0 {
-		return DefaultFoundationPool
-	}
-	byCPU := cpus / 4
-	byMem := int((availableBytes - (2 << 30)) / FoundationInstanceBytes)
-	n := byCPU
-	if byMem < n {
-		n = byMem
-	}
+// FoundationManifest is foundation.json: the pinned foundation artifacts.
+type FoundationManifest struct {
+	Format          string `json:"format"`
+	Model           string `json:"model"`
+	Revision        string `json:"revision"`
+	Layout          string `json:"layout"`
+	Precision       string `json:"precision"`
+	Graph           string `json:"graph"`
+	GraphSHA256     string `json:"graph_sha256"`
+	Weights         string `json:"weights"`
+	WeightsSHA256   string `json:"weights_sha256"`
+	WeightsBytes    int64  `json:"weights_bytes"`
+	TokenizerSHA256 string `json:"tokenizer_sha256"`
+	// Tokenizer optionally names the tokenizer.json shipped next to the manifest (a bare file
+	// name). The node loads it when TOKENIZER_JSON is unset, so the base model (graph,
+	// weights, tokenizer) is chosen by the manifest alone.
+	Tokenizer string `json:"tokenizer,omitempty"`
+	VocabSize int    `json:"vocab_size"`
+	MaxTokens int    `json:"max_tokens"`
+}
+
+// DefaultLanes is the scoring thread count when FOUNDATION_LANES is unset: one per
+// physical core this process may run on (cpus = poolCPUs(), two per core), 1..16. A lane is
+// one single-threaded score; the weights are shared, so a lane costs only its workspace.
+func DefaultLanes(cpus int) int {
+	n := cpus / 2
 	if n < 1 {
 		n = 1
 	}
-	if n > MaxFoundationPool {
-		n = MaxFoundationPool
+	if n > MaxFoundationLanes {
+		n = MaxFoundationLanes
 	}
 	return n
 }
 
-// availableMemoryBytes is the machine's memory on Linux (/proc/meminfo
-// MemTotal); 0 elsewhere, which keeps the derived pool at 1.
+// availableMemoryBytes is the memory this process may use on Linux: MemTotal,
+// capped by a cgroup limit when one is set (a container). 0 elsewhere, when
+// the size is unknown.
 func availableMemoryBytes() int64 {
-	b, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return 0
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		if strings.HasPrefix(line, "MemTotal:") {
-			f := strings.Fields(line)
-			if len(f) >= 2 {
-				if kb, err := strconv.ParseInt(f[1], 10, 64); err == nil {
-					return kb * 1024
+	var total int64
+	if b, err := os.ReadFile("/proc/meminfo"); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.HasPrefix(line, "MemTotal:") {
+				f := strings.Fields(line)
+				if len(f) >= 2 {
+					if kb, err := strconv.ParseInt(f[1], 10, 64); err == nil {
+						total = kb * 1024
+					}
 				}
 			}
 		}
 	}
-	return 0
+	for _, p := range []string{"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"} {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		v := strings.TrimSpace(string(b))
+		if v == "max" {
+			continue
+		}
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 && n < 1<<50 && (total == 0 || n < total) {
+			total = n
+		}
+	}
+	return total
+}
+
+// AvailableMemoryBytes is availableMemoryBytes for other packages, so the
+// foundation environment and the adapter budget size themselves from one number.
+func AvailableMemoryBytes() int64 { return availableMemoryBytes() }
+
+// FoundationResidentBytes is the RAM the shared MiniCheck environment will hold
+// (the configured FOUNDATION_MEMORY_MIB cap), 0 when no foundation is configured.
+func FoundationResidentBytes() int64 {
+	c, err := FoundationConfigFromEnv("")
+	if err != nil || !c.Enabled() {
+		return 0
+	}
+	mib := c.MemoryMiB
+	if mib <= 0 {
+		mib = DefaultFoundationMemoryMiB
+	}
+	return int64(mib) << 20
 }
 
 // Enabled reports whether a foundation is configured at all.
 func (c FoundationConfig) Enabled() bool { return strings.TrimSpace(c.ModelPath) != "" }
 
-// FoundationConfigFromEnv reads the FOUNDATION_* variables. tokenizerHash is
-// the digest of the tokenizer the node loaded. It returns an error for a
-// half-configured foundation (a path without its hash).
+// FoundationConfigFromEnv reads the FOUNDATION_* variables. tokenizerHash is the digest of
+// the tokenizer the node loaded. It returns an error for a half-configured foundation or a
+// retired setting.
 func FoundationConfigFromEnv(tokenizerHash string) (FoundationConfig, error) {
 	c := FoundationConfig{
 		ModelPath:       strings.TrimSpace(os.Getenv(FoundationModelPathEnv)),
@@ -206,10 +208,16 @@ func FoundationConfigFromEnv(tokenizerHash string) (FoundationConfig, error) {
 		Version:         strings.TrimSpace(os.Getenv(FoundationModelVersionEnv)),
 		EnginePath:      strings.TrimSpace(os.Getenv(FoundationEngineWasmEnv)),
 		EngineHash:      normalizeSHA(os.Getenv(FoundationEngineHashEnv)),
-		PoolSize:        DefaultPoolSize(runtime.NumCPU(), availableMemoryBytes()),
+		Lanes:           DefaultLanes(poolCPUs()),
 		TokenizerSH:     tokenizerHash,
 		DeltaCacheMax:   DefaultDeltaCacheMax,
 		DeltaCacheBytes: DefaultDeltaCacheBytes,
+		MemoryMiB:       DefaultFoundationMemoryMiB,
+	}
+	for k, why := range retiredFoundationEnv {
+		if strings.TrimSpace(os.Getenv(k)) != "" {
+			return c, fmt.Errorf("%s is no longer supported: %s", k, why)
+		}
 	}
 	if !c.Enabled() {
 		return c, nil
@@ -223,19 +231,19 @@ func FoundationConfigFromEnv(tokenizerHash string) (FoundationConfig, error) {
 	if c.EngineHash == "" {
 		return c, fmt.Errorf("%s is set but %s is not: the engine hash is required", FoundationEngineWasmEnv, FoundationEngineHashEnv)
 	}
-	if v := strings.TrimSpace(os.Getenv(FoundationPoolSizeEnv)); v != "" {
+	if v := strings.TrimSpace(os.Getenv(FoundationLanesEnv)); v != "" {
 		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > MaxFoundationPool {
-			return c, fmt.Errorf("%s=%q: want a whole number in 1..%d", FoundationPoolSizeEnv, v, MaxFoundationPool)
+		if err != nil || n < 1 || n > MaxFoundationLanes {
+			return c, fmt.Errorf("%s=%q: want a whole number in 1..%d", FoundationLanesEnv, v, MaxFoundationLanes)
 		}
-		c.PoolSize = n
+		c.Lanes = n
 	}
-	switch v := strings.ToLower(strings.TrimSpace(os.Getenv(FoundationInterruptEnv))); v {
-	case "", InterruptWatchdog:
-	case InterruptLoop:
-		c.LoopInterrupt = true
-	default:
-		return c, fmt.Errorf("%s=%q: want %q or %q", FoundationInterruptEnv, v, InterruptWatchdog, InterruptLoop)
+	if v := strings.TrimSpace(os.Getenv(FoundationMemoryEnv)); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 64 || n > 65536 {
+			return c, fmt.Errorf("%s=%q: want MiB in 64..65536", FoundationMemoryEnv, v)
+		}
+		c.MemoryMiB = n
 	}
 	if v := strings.TrimSpace(os.Getenv(FoundationDeltaCacheMaxEnv)); v != "" {
 		n, err := strconv.Atoi(v)
@@ -266,84 +274,218 @@ func normalizeSHA(s string) string {
 	return s
 }
 
-// SHA256File is the lowercase hex sha256 of a file.
+// SHA256File is the lowercase hex sha256 of a file (streamed).
 func SHA256File(path string) (string, int64, error) {
-	b, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return "", 0, err
 	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), int64(len(b)), nil
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-// Foundation is the loaded, shared Foundation Model: the compiled engine and
-// PoolSize instances, each holding the parsed graph. Safe for concurrent use;
-// scores are serialised per instance.
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// Foundation is the loaded, shared Foundation Model: the compiled engine and one live
+// environment holding the weights. Safe for concurrent use.
 type Foundation struct {
 	cfg      FoundationConfig
 	spec     FoundationSpec
-	wrt      wazero.Runtime
-	compiled wazero.CompiledModule
-	free     chan *foundationInstance
-	all      []*foundationInstance
-	mu       sync.Mutex // guards all / closed
-	closed   bool
+	manifest FoundationManifest
+	rt       *envRuntime
+	art      envArtifacts
+	weightSt os.FileInfo
 
-	instancesBuilt atomic.Int64
+	mu     sync.Mutex // guards env / closed / adapters / handles
+	env    *foundationEnv
+	closed bool
+	// adapters is the resident cache of the live environment (cleared on rebuild).
+	adapters   map[*LoRARuntime]*residentAdapter
+	nextHandle uint32
+	tick       uint64
+	resBytes   uint64
+	ctlMu      sync.Mutex // one control request at a time
 
-	// beforeCall, when set (tests only), runs after the deadline is armed and
-	// before a guarded engine call (score or adapter load): a slow engine.
-	beforeCall     func()
-	peakMemory     atomic.Uint64
+	envsBuilt      atomic.Int64
 	cacheLoads     atomic.Int64
 	cacheEvictions atomic.Int64
-
-	stuck      atomic.Int64  // workers swapped out while their abandoned call runs
-	stuckGrace time.Duration // tests only; 0 = the score deadline
+	peakMemory     atomic.Uint64
 }
 
-// foundationInstance is one engine instance with the foundation loaded and
-// its bounded delta cache.
-type foundationInstance struct {
-	mod     api.Module
-	handles map[*LoRARuntime]*cachedDelta // the adapters loaded in this guest
-	bytes   uint64                        // their padded bytes in the guest
-	tick    uint64                        // LRU clock
-	dead    bool
-	stdout  *cappedBuffer
-	stderr  *cappedBuffer
-}
-
-// cachedDelta is one adapter resident in an instance's guest.
-type cachedDelta struct {
-	handle  int32
+type residentAdapter struct {
+	handle  uint32
 	bytes   uint64
 	lastUse uint64
+	pins    int
+	loading chan struct{} // closed when the load finished (ok or not)
+	err     error
 }
 
-// DeltaCacheStats is the state of the delta caches across the instances.
+// DeltaCacheStats is the state of the resident adapter cache.
 type DeltaCacheStats struct {
 	MaxEntries    int    `json:"max_entries"`
 	MaxBytes      int64  `json:"max_bytes"`
-	Instances     int    `json:"instances"`
-	Resident      int    `json:"resident"`       // deltas loaded in a guest, summed over instances
-	ResidentBytes uint64 `json:"resident_bytes"` // their padded bytes, summed
-	Loads         int64  `json:"loads"`          // load_adapter calls (first loads and reloads after eviction)
+	Instances     int    `json:"instances"` // live environments (1)
+	Resident      int    `json:"resident"`
+	ResidentBytes uint64 `json:"resident_bytes"`
+	Loads         int64  `json:"loads"`
 	Evictions     int64  `json:"evictions"`
 }
 
-// LoadFoundation hashes and loads the engine and the graph, builds
-// cfg.PoolSize instances and returns the shared Foundation. It refuses (and
-// loads nothing) when a file's sha256 differs from its configured hash.
+// readManifest reads and checks the manifest and its files against cfg. It returns the
+// manifest, the verified graph bytes and the opened, verified weights file.
+func readManifest(cfg FoundationConfig) (FoundationManifest, []byte, *os.File, os.FileInfo, error) {
+	var m FoundationManifest
+	st, err := os.Stat(cfg.ModelPath)
+	if err != nil {
+		return m, nil, nil, nil, fmt.Errorf("wasm/runtime: foundation manifest: %w", err)
+	}
+	if st.Size() > foundationMaxManifest {
+		return m, nil, nil, nil, fmt.Errorf("wasm/runtime: foundation manifest %s is %d bytes", cfg.ModelPath, st.Size())
+	}
+	raw, err := os.ReadFile(cfg.ModelPath)
+	if err != nil {
+		return m, nil, nil, nil, fmt.Errorf("wasm/runtime: foundation manifest: %w", err)
+	}
+	if got := sha256Hex(raw); got != cfg.ModelHash {
+		return m, nil, nil, nil, fmt.Errorf("%w: manifest %s has sha256 %s, %s=%s", ErrFoundationMismatch, cfg.ModelPath, got, FoundationModelHashEnv, cfg.ModelHash)
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&m); err != nil {
+		return m, nil, nil, nil, fmt.Errorf("wasm/runtime: foundation manifest: %w", err)
+	}
+	if m.Format != FoundationManifestFormat {
+		return m, nil, nil, nil, fmt.Errorf("wasm/runtime: foundation manifest format %q, this node reads %q", m.Format, FoundationManifestFormat)
+	}
+	if m.Precision != "f32" || m.VocabSize < 1 || m.MaxTokens < 2 || m.MaxTokens > MaxFloatMaxTokens {
+		return m, nil, nil, nil, fmt.Errorf("wasm/runtime: foundation manifest: precision %q, vocab %d, max_tokens %d", m.Precision, m.VocabSize, m.MaxTokens)
+	}
+	if cfg.TokenizerSH == "" || !strings.EqualFold(m.TokenizerSHA256, cfg.TokenizerSH) {
+		return m, nil, nil, nil, fmt.Errorf("wasm/runtime: the foundation was exported for tokenizer %s, this node loaded %s", short(m.TokenizerSHA256), short(cfg.TokenizerSH))
+	}
+	dir := filepath.Dir(cfg.ModelPath)
+	file := func(name string) (string, error) {
+		if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+			return "", fmt.Errorf("wasm/runtime: foundation manifest names file %q (a bare file name next to the manifest)", name)
+		}
+		return filepath.Join(dir, name), nil
+	}
+	gp, err := file(m.Graph)
+	if err != nil {
+		return m, nil, nil, nil, err
+	}
+	wp, err := file(m.Weights)
+	if err != nil {
+		return m, nil, nil, nil, err
+	}
+	gst, err := os.Stat(gp)
+	if err != nil {
+		return m, nil, nil, nil, fmt.Errorf("wasm/runtime: foundation graph: %w", err)
+	}
+	if gst.Size() > foundationMaxGraphBytes {
+		return m, nil, nil, nil, fmt.Errorf("wasm/runtime: foundation graph %s is %d bytes, above %d", gp, gst.Size(), foundationMaxGraphBytes)
+	}
+	graph, err := os.ReadFile(gp)
+	if err != nil {
+		return m, nil, nil, nil, fmt.Errorf("wasm/runtime: foundation graph: %w", err)
+	}
+	if got := sha256Hex(graph); got != normalizeSHA(m.GraphSHA256) {
+		return m, nil, nil, nil, fmt.Errorf("%w: graph %s has sha256 %s, the manifest pins %s", ErrFoundationMismatch, gp, got, m.GraphSHA256)
+	}
+	wf, wst, err := openVerified(wp, m.WeightsSHA256, m.WeightsBytes)
+	if err != nil {
+		return m, nil, nil, nil, err
+	}
+	return m, graph, wf, wst, nil
+}
+
+// ManifestTokenizer reads the manifest at path, checks its sha256 against hash, and returns
+// the tokenizer digest it pins and the path of the tokenizer.json it ships ("" when it names
+// none). The node uses it to load the foundation's own tokenizer before the foundation.
+func ManifestTokenizer(path, hash string) (sha, tokPath string, err error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", fmt.Errorf("wasm/runtime: foundation manifest: %w", err)
+	}
+	if got := sha256Hex(raw); got != normalizeSHA(hash) {
+		return "", "", fmt.Errorf("%w: manifest %s has sha256 %s, %s=%s", ErrFoundationMismatch, path, got, FoundationModelHashEnv, hash)
+	}
+	var m FoundationManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return "", "", fmt.Errorf("wasm/runtime: foundation manifest: %w", err)
+	}
+	if m.Tokenizer != "" {
+		if m.Tokenizer != filepath.Base(m.Tokenizer) || strings.ContainsAny(m.Tokenizer, `/\`) {
+			return "", "", fmt.Errorf("wasm/runtime: foundation manifest names tokenizer %q (a bare file name next to the manifest)", m.Tokenizer)
+		}
+		tokPath = filepath.Join(filepath.Dir(path), m.Tokenizer)
+	}
+	return normalizeSHA(m.TokenizerSHA256), tokPath, nil
+}
+
+// openVerified opens path, checks its size and sha256 (streamed) and returns the open file
+// and its stat (re-checked after every load: a file changed on disk is never read silently).
+func openVerified(path, sha string, size int64) (*os.File, os.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("wasm/runtime: foundation weights: %w", err)
+	}
+	st, err := f.Stat()
+	if err != nil || st.Size() != size {
+		f.Close()
+		return nil, nil, fmt.Errorf("wasm/runtime: foundation weights %s: size %v, the manifest pins %d (%v)", path, sizeOf(st), size, err)
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, io.NewSectionReader(f, 0, size)); err != nil {
+		f.Close()
+		return nil, nil, fmt.Errorf("wasm/runtime: foundation weights: %w", err)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != normalizeSHA(sha) {
+		f.Close()
+		return nil, nil, fmt.Errorf("%w: weights %s have sha256 %s, the manifest pins %s", ErrFoundationMismatch, path, got, sha)
+	}
+	return f, st, nil
+}
+
+func sizeOf(st os.FileInfo) int64 {
+	if st == nil {
+		return -1
+	}
+	return st.Size()
+}
+
+// unchanged reports whether the open weights file is still the verified one.
+func (f *Foundation) unchanged() error {
+	st, err := f.art.weights.Stat()
+	if err != nil {
+		return err
+	}
+	if st.Size() != f.weightSt.Size() || !st.ModTime().Equal(f.weightSt.ModTime()) || !os.SameFile(st, f.weightSt) {
+		return fmt.Errorf("%w: the foundation weights changed on disk after they were verified", ErrFoundationMismatch)
+	}
+	return nil
+}
+
+// LoadFoundation checks every pinned file, compiles the engine and starts the shared
+// environment. It refuses (and loads nothing) when any hash differs from its pin.
 func LoadFoundation(ctx context.Context, cfg FoundationConfig) (*Foundation, error) {
 	if !cfg.Enabled() {
 		return nil, fmt.Errorf("wasm/runtime: no foundation configured (%s)", FoundationModelPathEnv)
 	}
-	if cfg.PoolSize < 1 {
-		cfg.PoolSize = DefaultFoundationPool
+	if cfg.Lanes < 1 {
+		cfg.Lanes = 1
 	}
-	if cfg.PoolSize > MaxFoundationPool {
-		cfg.PoolSize = MaxFoundationPool
+	if cfg.Lanes > MaxFoundationLanes {
+		cfg.Lanes = MaxFoundationLanes
 	}
 	if cfg.TokenizerSH == "" {
 		return nil, fmt.Errorf("wasm/runtime: foundation needs the node's tokenizer hash")
@@ -354,6 +496,12 @@ func LoadFoundation(ctx context.Context, cfg FoundationConfig) (*Foundation, err
 	if cfg.DeltaCacheBytes < 1 {
 		cfg.DeltaCacheBytes = DefaultDeltaCacheBytes
 	}
+	if cfg.MemoryMiB <= 0 {
+		cfg.MemoryMiB = DefaultFoundationMemoryMiB
+	}
+	if cfg.MemoryMiB > 65536 {
+		cfg.MemoryMiB = 65536
+	}
 	engine, err := os.ReadFile(cfg.EnginePath)
 	if err != nil {
 		return nil, fmt.Errorf("wasm/runtime: foundation engine: %w", err)
@@ -361,176 +509,74 @@ func LoadFoundation(ctx context.Context, cfg FoundationConfig) (*Foundation, err
 	if got := sha256Hex(engine); got != cfg.EngineHash {
 		return nil, fmt.Errorf("%w: engine %s has sha256 %s, %s=%s", ErrFoundationMismatch, cfg.EnginePath, got, FoundationEngineHashEnv, cfg.EngineHash)
 	}
-	model, err := readFoundationModel(cfg)
+	if err := CheckFoundationEngine(engine); err != nil {
+		return nil, fmt.Errorf("wasm/runtime: foundation engine: %w", err)
+	}
+	m, graph, wf, wst, err := readManifest(cfg)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := CheckFoundationEngine(engine); err != nil {
+	rt, err := newEnvRuntime(engine)
+	if err != nil {
+		wf.Close()
 		return nil, fmt.Errorf("wasm/runtime: foundation engine: %w", err)
 	}
-	limit := cfg.MemoryLimitPages
-	if limit == 0 {
-		limit = FoundationMemoryLimitPages
-	}
-	wrt := wazero.NewRuntimeWithConfig(ctx, foundationRuntimeConfig(limit, cfg.LoopInterrupt))
-	if _, err := wasi_snapshot_preview1.Instantiate(ctx, wrt); err != nil {
-		wrt.Close(ctx) //nolint:errcheck
-		return nil, fmt.Errorf("wasm/runtime: instantiating the WASI host: %w", err)
-	}
-	compiled, err := wrt.CompileModule(ctx, engine)
+	f := &Foundation{cfg: cfg, manifest: m, rt: rt, art: envArtifacts{graph: graph, weights: wf, wsize: m.WeightsBytes},
+		weightSt: wst, adapters: map[*LoRARuntime]*residentAdapter{}}
+	env, spec, err := f.startEnv()
 	if err != nil {
-		wrt.Close(ctx) //nolint:errcheck
-		return nil, fmt.Errorf("wasm/runtime: compiling foundation engine: %w", err)
+		f.closeFiles()
+		return nil, err
 	}
-	for _, f := range compiled.ImportedFunctions() {
-		mod, name, _ := f.Import()
-		if mod != WASIModule || !allowedWASIImports[name] {
-			wrt.Close(ctx) //nolint:errcheck
-			return nil, fmt.Errorf("wasm/runtime: foundation engine imports %s.%s, which this host does not provide", mod, name)
-		}
-	}
-	f := &Foundation{cfg: cfg, wrt: wrt, compiled: compiled, free: make(chan *foundationInstance, cfg.PoolSize)}
-	for i := 0; i < cfg.PoolSize; i++ {
-		inst, spec, err := f.newInstance(ctx, model)
-		if err != nil {
-			f.Close(ctx) //nolint:errcheck
-			return nil, err
-		}
-		if i == 0 {
-			f.spec = spec
-		} else if !sameSpec(f.spec, spec) {
-			f.Close(ctx) //nolint:errcheck
-			return nil, fmt.Errorf("wasm/runtime: foundation instances report different specs")
-		}
-		f.all = append(f.all, inst)
-		f.free <- inst
-	}
+	f.env, f.spec = env, spec
 	return f, nil
 }
 
-func sha256Hex(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
+func (f *Foundation) envSpec() envSpec {
+	return envSpec{lanes: f.cfg.Lanes, vocab: f.manifest.VocabSize, maxTokens: f.manifest.MaxTokens,
+		maxAdapter: int(LoRADefaultMaxBytes), memMaxPages: uint64(f.cfg.MemoryMiB) << 20 / (64 << 10),
+		loadTimeout: FoundationLoadTimeout}
 }
 
-// readFoundationModel reads the graph and checks its hash (every time it is
-// read: a file that changed on disk is never loaded silently).
-func readFoundationModel(cfg FoundationConfig) ([]byte, error) {
-	st, err := os.Stat(cfg.ModelPath)
+// startEnv starts a fresh environment on the verified artifacts.
+func (f *Foundation) startEnv() (*foundationEnv, FoundationSpec, error) {
+	if err := f.unchanged(); err != nil {
+		return nil, FoundationSpec{}, err
+	}
+	t0 := time.Now()
+	env, js, err := startFoundationEnv(f.rt, f.envSpec(), f.art)
 	if err != nil {
-		return nil, fmt.Errorf("wasm/runtime: foundation model: %w", err)
+		return nil, FoundationSpec{}, err
 	}
-	if st.Size() > foundationMaxModelSize {
-		return nil, fmt.Errorf("wasm/runtime: foundation model %s is %d bytes, above the %d byte limit", cfg.ModelPath, st.Size(), foundationMaxModelSize)
-	}
-	model, err := os.ReadFile(cfg.ModelPath)
-	if err != nil {
-		return nil, fmt.Errorf("wasm/runtime: foundation model: %w", err)
-	}
-	if got := sha256Hex(model); got != cfg.ModelHash {
-		return nil, fmt.Errorf("%w: model %s has sha256 %s, %s=%s", ErrFoundationMismatch, cfg.ModelPath, got, FoundationModelHashEnv, cfg.ModelHash)
-	}
-	return model, nil
-}
-
-// CheckFoundationEngine is the structural check of an engine module: a
-// well-formed reactor (exports _initialize, not _start) with every ABI export
-// and a memory, importing only allowed WASI functions.
-func CheckFoundationEngine(b []byte) (FloatModuleInfo, error) {
-	info, err := checkModuleImports(b)
-	if err != nil {
-		return info, err
-	}
-	exps, err := exportNames(b)
-	if err != nil {
-		return info, err
-	}
-	if _, ok := exps[fnStart]; ok {
-		return info, fmt.Errorf("exports %q: a WASI command, not the reactor engine", fnStart)
-	}
-	for _, name := range foundationExports {
-		if _, ok := exps[name]; !ok {
-			return info, fmt.Errorf("missing export %q (ABI %d)", name, FoundationABIVersion)
-		}
-	}
-	return info, nil
-}
-
-func foundationRuntimeConfig(limitPages uint32, loopInterrupt bool) wazero.RuntimeConfig {
-	return cachedRuntimeConfig().
-		WithCloseOnContextDone(loopInterrupt).
-		WithMemoryLimitPages(limitPages).
-		WithMemoryCapacityFromMax(true)
-}
-
-// foundationModuleConfig is the fixed host: nothing to read, fixed clocks and
-// random source, capped stdio, the reactor's _initialize as the start function.
-func foundationModuleConfig(stdout, stderr *cappedBuffer) wazero.ModuleConfig {
-	return wazero.NewModuleConfig().
-		WithName("").
-		WithArgs("foundation_engine").
-		WithStdin(bytes.NewReader(nil)).
-		WithStdout(stdout).
-		WithStderr(stderr).
-		WithRandSource(newFixedRandSource()).
-		WithWalltime(fixedWalltime, sys.ClockResolution(1)).
-		WithNanotime(fixedNanotime, sys.ClockResolution(1)).
-		WithNanosleep(func(int64) {}).
-		WithOsyield(func() {}).
-		WithStartFunctions(fnInitialize)
-}
-
-// newInstance instantiates the engine and loads model into it.
-func (f *Foundation) newInstance(ctx context.Context, model []byte) (*foundationInstance, FoundationSpec, error) {
-	stdout, stderr := newCappedBuffer(foundationStdioCap), newCappedBuffer(foundationStdioCap)
-	mod, err := f.wrt.InstantiateModule(ctx, f.compiled, foundationModuleConfig(stdout, stderr))
-	if err != nil {
-		return nil, FoundationSpec{}, fmt.Errorf("wasm/runtime: instantiating foundation engine: %w%s", err, tail(stderr))
-	}
-	inst := &foundationInstance{mod: mod, handles: map[*LoRARuntime]*cachedDelta{}, stdout: stdout, stderr: stderr}
-	abi, err := call1(ctx, mod, fnABI)
-	if err != nil || abi != FoundationABIVersion {
-		mod.Close(ctx) //nolint:errcheck
-		if err != nil {
-			return nil, FoundationSpec{}, fmt.Errorf("wasm/runtime: foundation engine %s: %w", fnABI, err)
-		}
-		return nil, FoundationSpec{}, fmt.Errorf("wasm/runtime: foundation engine declares ABI %d, this node runs %d", abi, FoundationABIVersion)
-	}
-	status, err := inst.callWithBytes(ctx, fnLoadFoundation, model)
-	if err != nil {
-		mod.Close(ctx) //nolint:errcheck
-		return nil, FoundationSpec{}, fmt.Errorf("wasm/runtime: load_foundation: %w", err)
-	}
-	if status != 0 {
-		msg := inst.message(ctx)
-		mod.Close(ctx) //nolint:errcheck
-		return nil, FoundationSpec{}, fmt.Errorf("wasm/runtime: the engine refused the foundation graph (status %d): %s", status, msg)
-	}
-	n, err := call1(ctx, mod, fnFoundationSpec)
-	if err != nil || n <= 0 {
-		mod.Close(ctx) //nolint:errcheck
-		return nil, FoundationSpec{}, fmt.Errorf("wasm/runtime: foundation_spec failed (%d): %v", n, err)
+	if err := f.unchanged(); err != nil { // read while it changed: refuse what was loaded
+		env.close()
+		return nil, FoundationSpec{}, err
 	}
 	var spec FoundationSpec
-	if err := json.Unmarshal([]byte(inst.message(ctx)), &spec); err != nil {
-		mod.Close(ctx) //nolint:errcheck
-		return nil, FoundationSpec{}, fmt.Errorf("wasm/runtime: foundation_spec is not JSON: %w", err)
+	if err := json.Unmarshal([]byte(js), &spec); err != nil {
+		env.close()
+		return nil, FoundationSpec{}, fmt.Errorf("wasm/runtime: engine spec is not JSON: %w", err)
 	}
 	if err := spec.Check(); err != nil {
-		mod.Close(ctx) //nolint:errcheck
+		env.close()
 		return nil, FoundationSpec{}, fmt.Errorf("wasm/runtime: %w", err)
 	}
-	f.instancesBuilt.Add(1)
-	if m := mod.Memory(); m != nil {
-		f.notePeak(uint64(m.Size()))
+	if spec.ABI != FoundationABIVersion || spec.VocabSize != f.manifest.VocabSize || spec.MaxTokens != f.manifest.MaxTokens || spec.Lanes != f.cfg.Lanes {
+		env.close()
+		return nil, FoundationSpec{}, fmt.Errorf("wasm/runtime: engine reports abi %d vocab %d max_tokens %d lanes %d", spec.ABI, spec.VocabSize, spec.MaxTokens, spec.Lanes)
 	}
-	return inst, spec, nil
+	f.envsBuilt.Add(1)
+	f.notePeak(env.memoryBytes())
+	log.Info().Int("lanes", f.cfg.Lanes).Dur("load", time.Since(t0)).Uint64("memory_bytes", env.memoryBytes()).
+		Msg("[foundation] shared environment ready: one resident weight set")
+	return env, spec, nil
 }
 
-func sameSpec(a, b FoundationSpec) bool {
-	ja, _ := json.Marshal(a)
-	jb, _ := json.Marshal(b)
-	return bytes.Equal(ja, jb)
+func (f *Foundation) closeFiles() {
+	if f.art.weights != nil {
+		f.art.weights.Close()
+	}
+	f.rt.close()
 }
 
 func (f *Foundation) notePeak(n uint64) {
@@ -542,68 +588,92 @@ func (f *Foundation) notePeak(n uint64) {
 	}
 }
 
-func call1(ctx context.Context, mod api.Module, name string, args ...uint64) (int32, error) {
-	fn := mod.ExportedFunction(name)
-	if fn == nil {
-		return 0, fmt.Errorf("engine has no export %q", name)
+// liveEnv returns the live environment, rebuilding a retired one first.
+func (f *Foundation) liveEnv() (*foundationEnv, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return nil, errors.New("wasm/runtime: foundation is closed")
 	}
-	res, err := fn.Call(ctx, args...)
+	if f.env != nil && !f.env.retired.Load() {
+		return f.env, nil
+	}
+	old := f.env
+	f.env = nil
+	f.adapters = map[*LoRARuntime]*residentAdapter{}
+	f.resBytes = 0
+	if old != nil {
+		go old.close()
+	}
+	env, spec, err := f.startEnv()
 	if err != nil {
-		return 0, err
+		return nil, fmt.Errorf("wasm/runtime: rebuilding the foundation environment: %w", err)
 	}
-	if len(res) == 0 {
-		return 0, fmt.Errorf("%s returned nothing", name)
+	if !sameSpec(spec, f.spec) {
+		env.close()
+		return nil, fmt.Errorf("wasm/runtime: rebuilt foundation environment reports a different spec")
 	}
-	return int32(uint32(res[0])), nil
+	f.env = env
+	return env, nil
 }
 
-// callWithBytes copies b into guest memory, calls name(ptr, len) and frees
-// the copy.
-func (inst *foundationInstance) callWithBytes(ctx context.Context, name string, b []byte) (int32, error) {
-	ptr, err := call1(ctx, inst.mod, fnTgAlloc, uint64(uint32(len(b))))
+func sameSpec(a, b FoundationSpec) bool {
+	ja, _ := json.Marshal(a)
+	jb, _ := json.Marshal(b)
+	return string(ja) == string(jb)
+}
+
+// CheckFoundationEngine is the structural check of an engine module: a wasm32 command
+// (exports _start and wasi_thread_start) importing only the ABI-3 host functions and one
+// memory.
+func CheckFoundationEngine(b []byte) error {
+	imps, err := wasmImports(b)
 	if err != nil {
-		return 0, fmt.Errorf("%s: %w", fnTgAlloc, err)
+		return err
 	}
-	if ptr == 0 {
-		return 0, fmt.Errorf("%s(%d) returned a null pointer", fnTgAlloc, len(b))
+	var bad []string
+	mem := 0
+	for _, im := range imps {
+		if !foundationEngineImports[im] {
+			bad = append(bad, im)
+		}
+		if im == "env.memory" {
+			mem++
+		}
 	}
-	if !inst.mod.Memory().Write(uint32(ptr), b) {
-		return 0, fmt.Errorf("writing %d bytes at %d failed", len(b), ptr)
+	if len(bad) > 0 {
+		return fmt.Errorf("imports the host does not provide: %s", strings.Join(bad, ", "))
 	}
-	status, err := call1(ctx, inst.mod, name, uint64(uint32(ptr)), uint64(uint32(len(b))))
-	_, _ = call1(ctx, inst.mod, fnTgFree, uint64(uint32(ptr)), uint64(uint32(len(b))))
-	return status, err
-}
-
-// message reads the engine's message buffer (an error text or the spec).
-func (inst *foundationInstance) message(ctx context.Context) string {
-	p, err := call1(ctx, inst.mod, fnMessagePtr)
+	if mem != 1 {
+		return fmt.Errorf("imports %d memories, the engine shares exactly one (env.memory)", mem)
+	}
+	exps, err := exportNames(b)
 	if err != nil {
-		return ""
+		return err
 	}
-	n, err := call1(ctx, inst.mod, fnMessageLen)
-	if err != nil || n <= 0 {
-		return ""
+	rawImps, err := wasmbin.Imports(b)
+	if err != nil {
+		return err
 	}
-	b, ok := inst.mod.Memory().Read(uint32(p), uint32(n))
-	if !ok {
-		return ""
+	mem64 := false
+	for _, im := range rawImps {
+		if im.Module == "env" && im.Name == "memory" {
+			mem64 = im.Memory64
+		}
 	}
-	return string(b)
+	req := []string{fnStart, "wasi_thread_start"}
+	if mem64 {
+		req = []string{fnStart, "tg_lane", "__stack_pointer"}
+	}
+	for _, name := range req {
+		if _, ok := exps[name]; !ok {
+			return fmt.Errorf("missing export %q (ABI %d)", name, FoundationABIVersion)
+		}
+	}
+	return nil
 }
 
-func tail(b *cappedBuffer) string {
-	s := strings.TrimSpace(b.buf.String())
-	if s == "" {
-		return ""
-	}
-	if len(s) > 300 {
-		s = "..." + s[len(s)-300:]
-	}
-	return " (stderr: " + s + ")"
-}
-
-// Hash is the foundation graph's sha256 (F).
+// Hash is the foundation identity F: the sha256 of its manifest.
 func (f *Foundation) Hash() string { return f.cfg.ModelHash }
 
 // Version is FOUNDATION_MODEL_VERSION.
@@ -615,160 +685,165 @@ func (f *Foundation) EngineHash() string { return f.cfg.EngineHash }
 // TokenizerHash is the digest of the tokenizer every adapter must name (T).
 func (f *Foundation) TokenizerHash() string { return f.cfg.TokenizerSH }
 
+// Manifest is the pinned foundation manifest.
+func (f *Foundation) Manifest() FoundationManifest { return f.manifest }
+
 // Spec is the LoRA input layout the engine reported.
 func (f *Foundation) Spec() FoundationSpec { return f.spec }
 
-// Interrupt is how the per-score deadline is enforced (FOUNDATION_INTERRUPT).
-func (f *Foundation) Interrupt() string {
-	if f.cfg.LoopInterrupt {
-		return InterruptLoop
+// Interrupt names how a score is stopped: in the guest (cancel word, epoch deadline).
+func (f *Foundation) Interrupt() string { return "in-guest" }
+
+// Lanes is how many engine threads score at once over the one weight set.
+func (f *Foundation) Lanes() int { return f.cfg.Lanes }
+
+// PoolSize is the scoring parallelism the scheduler may use (the lane count).
+func (f *Foundation) PoolSize() int { return f.cfg.Lanes }
+
+// InstancesBuilt counts environments started so far (1, plus one per rebuild after a
+// fault). Tests pin it.
+func (f *Foundation) InstancesBuilt() int64 { return f.envsBuilt.Load() }
+
+// MemoryBytes is the environment's linear memory: the largest measured so far. It holds
+// the one weight set, the adapter cache and every lane's workspace.
+func (f *Foundation) MemoryBytes() uint64 {
+	f.mu.Lock()
+	env := f.env
+	f.mu.Unlock()
+	if env != nil {
+		f.notePeak(env.memoryBytes())
 	}
-	return InterruptWatchdog
+	return f.peakMemory.Load()
 }
 
-// PoolSize is how many engine instances hold the foundation.
-func (f *Foundation) PoolSize() int { return f.cfg.PoolSize }
+// InstanceMemoryBytes is MemoryBytes (there is one environment).
+func (f *Foundation) InstanceMemoryBytes() uint64 { return f.MemoryBytes() }
 
-// InstancesBuilt counts engine instantiations so far (PoolSize, plus one per
-// instance rebuilt after a trap or a timed-out score). Tests pin it.
-func (f *Foundation) InstancesBuilt() int64 { return f.instancesBuilt.Load() }
-
-// MemoryBytes is the linear memory the instances hold: the largest measured
-// so far per instance, times the pool size.
-func (f *Foundation) MemoryBytes() uint64 { return f.peakMemory.Load() * uint64(f.cfg.PoolSize) }
-
-// InstanceMemoryBytes is the largest linear memory one instance has reached.
-func (f *Foundation) InstanceMemoryBytes() uint64 { return f.peakMemory.Load() }
-
-// CacheStats reports the delta caches (waits for in-flight scores).
+// CacheStats reports the resident adapter cache.
 func (f *Foundation) CacheStats() DeltaCacheStats {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	st := DeltaCacheStats{MaxEntries: f.cfg.DeltaCacheMax, MaxBytes: f.cfg.DeltaCacheBytes,
 		Loads: f.cacheLoads.Load(), Evictions: f.cacheEvictions.Load()}
-	f.mu.Lock()
-	closed, n := f.closed, len(f.all)
-	f.mu.Unlock()
-	if closed {
-		return st
-	}
-	for i := 0; i < n; i++ {
-		inst := <-f.free
-		if !inst.dead {
-			st.Instances++
-			st.Resident += len(inst.handles)
-			st.ResidentBytes += inst.bytes
+	if f.env != nil && !f.closed {
+		st.Instances = 1
+		for _, r := range f.adapters {
+			if r.err == nil {
+				st.Resident++
+			}
 		}
-		f.free <- inst
+		st.ResidentBytes = f.resBytes
 	}
 	return st
 }
 
-// Expect is what a safetensors delta package must match to run on this foundation for an
-// intent of class ("" accepts either).
+// Expect is what a delta package must match to run on this foundation for an intent of
+// class ("" accepts either).
 func (f *Foundation) Expect(class string) LoRAExpect {
 	return LoRAExpect{FoundationHash: f.cfg.ModelHash, TokenizerHash: f.cfg.TokenizerSH, Class: class, Spec: f.spec}
 }
 
-// acquire takes a free instance, rebuilding a dead one first. A context that
-// has already ended takes nothing (and kills nothing): that is the caller's
-// failure, not an engine call that went wrong.
-func (f *Foundation) acquire(ctx context.Context) (*foundationInstance, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	var inst *foundationInstance
-	select {
-	case inst = <-f.free:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	if !inst.dead {
-		return inst, nil
-	}
-	model, err := readFoundationModel(f.cfg)
-	if err != nil {
-		f.free <- inst
-		return nil, err
-	}
-	fresh, spec, err := f.newInstance(context.Background(), model)
-	if err != nil {
-		f.free <- inst
-		return nil, err
-	}
-	if !sameSpec(spec, f.spec) {
-		fresh.mod.Close(context.Background()) //nolint:errcheck
-		f.free <- inst
-		return nil, fmt.Errorf("wasm/runtime: rebuilt foundation instance reports a different spec")
-	}
+// acquireAdapter makes rt resident in env and pins it for one score. Before a load, the
+// least recently scored unpinned adapters are unloaded until the new one fits the bounds.
+func (f *Foundation) acquireAdapter(ctx context.Context, env *foundationEnv, rt *LoRARuntime) (uint32, error) {
 	f.mu.Lock()
-	for i, old := range f.all {
-		if old == inst {
-			f.all[i] = fresh
-		}
+	if f.env != env {
+		f.mu.Unlock()
+		return 0, errEnvRetired
 	}
-	f.mu.Unlock()
-	return fresh, nil
-}
-
-func (f *Foundation) release(inst *foundationInstance) { f.free <- inst }
-
-// kill closes a dead instance's module; the next acquire rebuilds it.
-func (inst *foundationInstance) kill() {
-	inst.dead = true
-	inst.handles = map[*LoRARuntime]*cachedDelta{}
-	inst.bytes = 0
-	inst.mod.Close(context.Background()) //nolint:errcheck
-}
-
-// ensureAdapter returns rt's guest handle in inst, loading its validated
-// package first when it is not resident. Before a load, the least recently
-// scored deltas are evicted until the new one fits the cache bound (count
-// and bytes); every eviction is logged and counted. The package re-enters the
-// guest exactly as it was validated (the same bytes, re-checked by the
-// engine), so the foundation and tokenizer gate holds on the cache path too.
-func (inst *foundationInstance) ensureAdapter(ctx context.Context, f *Foundation, rt *LoRARuntime) (int32, error) {
-	inst.tick++
-	if d, ok := inst.handles[rt]; ok {
-		d.lastUse = inst.tick
-		return d.handle, nil
+	f.tick++
+	if r, ok := f.adapters[rt]; ok {
+		r.pins++
+		r.lastUse = f.tick
+		ld := r.loading
+		f.mu.Unlock()
+		<-ld
+		if r.err != nil {
+			f.releaseAdapter(env, rt)
+			return 0, r.err
+		}
+		return r.handle, nil
 	}
 	need := rt.GuestBytes()
-	for len(inst.handles) > 0 && (len(inst.handles)+1 > f.cfg.DeltaCacheMax || inst.bytes+need > uint64(f.cfg.DeltaCacheBytes)) {
-		inst.evictLRU(ctx, f, rt)
+	var victims []*residentAdapter
+	for len(f.adapters)+1 > f.cfg.DeltaCacheMax || f.resBytes+need > uint64(f.cfg.DeltaCacheBytes) {
+		v, vrt := f.lruVictim()
+		if v == nil {
+			break // everything resident is in use: bounded by the lane count, logged below
+		}
+		delete(f.adapters, vrt)
+		f.resBytes -= v.bytes
+		victims = append(victims, v)
+		f.cacheEvictions.Add(1)
+		log.Info().Str("evicted_adapter", short(vrt.hash)).Str("for_adapter", short(rt.hash)).Uint64("delta_bytes", v.bytes).
+			Int("resident", len(f.adapters)).Uint64("resident_bytes", f.resBytes).Int("max_entries", f.cfg.DeltaCacheMax).
+			Int64("max_bytes", f.cfg.DeltaCacheBytes).Msg("[foundation] adapter cache bound reached: unloaded the least recently scored adapter (reloaded from its validated package on its next score)")
 	}
-	h, err := inst.callWithBytes(ctx, fnLoadAdapter, rt.adapter.Raw)
-	if err != nil {
-		return 0, err
-	}
-	if h <= 0 {
-		return 0, &LoRARejectError{Reason: loraGuestReason(inst.message(ctx)), Detail: fmt.Sprintf("the engine refused the adapter (status %d): %s", h, inst.message(ctx))}
-	}
-	inst.handles[rt] = &cachedDelta{handle: h, bytes: need, lastUse: inst.tick}
-	inst.bytes += need
-	f.cacheLoads.Add(1)
-	return h, nil
-}
+	f.nextHandle++
+	r := &residentAdapter{handle: f.nextHandle, bytes: need, lastUse: f.tick, pins: 1, loading: make(chan struct{})}
+	f.adapters[rt] = r
+	f.resBytes += need
+	f.mu.Unlock()
 
-// evictLRU unloads the least recently scored delta from the guest.
-func (inst *foundationInstance) evictLRU(ctx context.Context, f *Foundation, forRT *LoRARuntime) {
-	var victim *LoRARuntime
-	var oldest uint64 = ^uint64(0)
-	for rt, d := range inst.handles {
-		if d.lastUse < oldest {
-			victim, oldest = rt, d.lastUse
+	f.ctlMu.Lock()
+	for _, v := range victims {
+		if res, _ := env.control(envOpUnload, v.handle, nil, FloatScoreTimeout()); res.err != nil {
+			break
 		}
 	}
-	if victim == nil {
-		return
+	tl := time.Now()
+	res, bytes := env.control(envOpLoad, r.handle, rt.adapter.Raw, FloatScoreTimeout())
+	f.ctlMu.Unlock()
+	perftrace.SpanNote(ctx, "delta_load", "", short(rt.hash), tl, 0)
+	switch {
+	case res.err != nil:
+		r.err = res.err
+	case res.status == envStatusReject:
+		r.err = fmt.Errorf("%w: %w", ErrFloatGuest, &LoRARejectError{Reason: loraGuestReason(res.msg), Detail: "the engine refused the adapter: " + res.msg})
+	case res.status != envStatusOK:
+		r.err = res.error("load_adapter")
+	default:
+		f.cacheLoads.Add(1)
+		f.mu.Lock()
+		if f.env == env && bytes > 0 {
+			f.resBytes += uint64(bytes) - r.bytes
+			r.bytes = uint64(bytes)
+		}
+		f.mu.Unlock()
 	}
-	d := inst.handles[victim]
-	_, _ = call1(ctx, inst.mod, fnUnloadAdapter, uint64(uint32(d.handle)))
-	delete(inst.handles, victim)
-	inst.bytes -= d.bytes
-	f.cacheEvictions.Add(1)
-	log.Info().Str("evicted_adapter", short(victim.hash)).Str("for_adapter", short(forRT.hash)).
-		Uint64("delta_bytes", d.bytes).Int("resident", len(inst.handles)).Uint64("resident_bytes", inst.bytes).
-		Int("max_entries", f.cfg.DeltaCacheMax).Int64("max_bytes", f.cfg.DeltaCacheBytes).
-		Msg("[foundation] delta cache bound reached: evicted the least recently scored adapter from the guest (reloaded from its validated package on its next score)")
+	close(r.loading)
+	if r.err != nil {
+		f.mu.Lock()
+		if f.adapters[rt] == r {
+			delete(f.adapters, rt)
+			f.resBytes -= r.bytes
+		}
+		f.mu.Unlock()
+		return 0, r.err
+	}
+	return r.handle, nil
+}
+
+func (f *Foundation) lruVictim() (*residentAdapter, *LoRARuntime) {
+	var victim *residentAdapter
+	var vrt *LoRARuntime
+	for rt, r := range f.adapters {
+		if r.pins > 0 {
+			continue
+		}
+		if victim == nil || r.lastUse < victim.lastUse {
+			victim, vrt = r, rt
+		}
+	}
+	return victim, vrt
+}
+
+func (f *Foundation) releaseAdapter(env *foundationEnv, rt *LoRARuntime) {
+	f.mu.Lock()
+	if r, ok := f.adapters[rt]; ok && f.env == env && r.pins > 0 {
+		r.pins--
+	}
+	f.mu.Unlock()
 }
 
 // loraGuestReason maps the engine's "reason: detail" message to a reason.
@@ -779,202 +854,73 @@ func loraGuestReason(msg string) string {
 	return LoRAReasonBadHeader
 }
 
-// score runs one score of rt on ids, in one instance, under the per-score
-// deadline (see guard). A trap kills the instance (rebuilt lazily).
+// score runs one score of rt on ids under the per-score deadline. A request interrupted by
+// another request's fault (the environment was retired) runs once more on a fresh
+// environment: the same foundation, adapter and input, so the same bits.
 func (f *Foundation) score(ctx context.Context, rt *LoRARuntime, ids []int64) (ModelScore, error) {
-	inst, err := f.acquire(ctx)
-	if err != nil {
-		return ModelScore{}, fmt.Errorf("wasm/runtime: foundation: %w", err)
+	for attempt := 0; ; attempt++ {
+		s, err := f.scoreOnce(ctx, rt, ids)
+		if errors.Is(err, errEnvRetired) && attempt == 0 && ctx.Err() == nil {
+			continue
+		}
+		return s, err
 	}
-	limit := FloatScoreTimeout()
-	callCtx, cancel := context.WithTimeout(ctx, limit)
-	defer cancel()
-	var s ModelScore
-	err = f.guard(ctx, callCtx, limit, inst, fnScore, func() error {
-		var e error
-		s, e = f.scoreIn(ctx, callCtx, limit, inst, rt, ids)
-		return e
-	})
+}
+
+func (f *Foundation) scoreOnce(ctx context.Context, rt *LoRARuntime, ids []int64) (ModelScore, error) {
+	if err := ctx.Err(); err != nil {
+		return ModelScore{}, fmt.Errorf("wasm/runtime: foundation score stopped: %w", err)
+	}
+	env, err := f.liveEnv()
 	if err != nil {
 		return ModelScore{}, err
 	}
-	return s, nil
-}
-
-// guard runs fn (guest calls on inst, which the caller acquired) under
-// callCtx's deadline and returns inst to the pool. Loop interrupt: wazero
-// stops fn in place. Watchdog: past the deadline fn is abandoned and the
-// caller gets the error at once; inst rejoins the pool when fn ends, or is
-// replaced by a fresh worker if fn is still running a grace period later
-// (watchAbandoned).
-func (f *Foundation) guard(ctx, callCtx context.Context, limit time.Duration, inst *foundationInstance, what string, fn func() error) error {
-	run := fn
-	if f.beforeCall != nil {
-		run = func() error { f.beforeCall(); return fn() }
-	}
-	if f.cfg.LoopInterrupt {
-		err := run()
-		f.release(inst)
-		return err
-	}
-	done := make(chan error, 1)
-	go func() { done <- run() }()
-	select {
-	case err := <-done:
-		f.release(inst)
-		return err
-	case <-callCtx.Done():
-		go f.watchAbandoned(inst, done, what, time.Now())
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("wasm/runtime: foundation %s stopped: %w", what, ctxErr)
-		}
-		return fmt.Errorf("%w: %w: %s did not finish within %s (%s; abandoned by the %s)", ErrFloatGuest, ErrScoreTimeout, what, limit, ScoreTimeoutEnv, InterruptWatchdog)
-	}
-}
-
-// watchAbandoned waits for an abandoned call. Ending within the grace period
-// (the score deadline), its worker rejoins the pool. Still running after it,
-// the worker is swapped for a placeholder that the next acquire rebuilds, so
-// scoring and shutdown never wait on it; its module is closed when (if) the
-// call ends. At most PoolSize workers are swapped out at once (each keeps its
-// memory until its call ends); past that the stuck worker stays out of the
-// pool until its call ends.
-func (f *Foundation) watchAbandoned(inst *foundationInstance, done <-chan error, what string, since time.Time) {
-	grace := f.stuckGrace
-	if grace <= 0 {
-		grace = FloatScoreTimeout()
-	}
-	t := time.NewTimer(grace)
-	defer t.Stop()
-	select {
-	case <-done:
-		log.Warn().Str("call", what).Dur("after_deadline", time.Since(since)).
-			Msg("[foundation] abandoned call ended; its worker is back in the pool")
-		f.release(inst)
-		return
-	case <-t.C:
-	}
-	replaced := f.replaceStuck(inst)
-	log.Error().Str("call", what).Dur("after_deadline", time.Since(since)).Bool("replaced", replaced).
-		Int64("stuck_workers", f.stuck.Load()).Int("pool", f.cfg.PoolSize).
-		Msg("[foundation] abandoned call is still running: a fresh worker replaces it (replaced=false: the stuck-worker cap is reached and the pool runs one worker short). It keeps a CPU core and its memory until it ends; restart the node or set " + FoundationInterruptEnv + "=" + InterruptLoop + " if this repeats")
-	<-done
-	log.Warn().Str("call", what).Dur("after_deadline", time.Since(since)).
-		Msg("[foundation] stuck call ended")
-	if replaced {
-		inst.mod.Close(context.Background()) //nolint:errcheck
-		f.stuck.Add(-1)
-		return
-	}
-	f.release(inst)
-}
-
-// replaceStuck puts a dead placeholder in inst's place (rebuilt by the next
-// acquire), unless the foundation is closed or PoolSize workers are already
-// swapped out.
-func (f *Foundation) replaceStuck(inst *foundationInstance) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.closed || f.stuck.Load() >= int64(f.cfg.PoolSize) {
-		return false
-	}
-	ph := &foundationInstance{dead: true, handles: map[*LoRARuntime]*cachedDelta{}}
-	for i, old := range f.all {
-		if old == inst {
-			f.all[i] = ph
-		}
-	}
-	f.stuck.Add(1)
-	f.free <- ph // inst is out of the pool, so there is room
-	return true
-}
-
-// scoreIn is one score's guest calls on inst, which the caller holds.
-func (f *Foundation) scoreIn(ctx, callCtx context.Context, limit time.Duration, inst *foundationInstance, rt *LoRARuntime, ids []int64) (ModelScore, error) {
-
-	h, err := inst.ensureAdapter(callCtx, f, rt)
+	h, err := f.acquireAdapter(ctx, env, rt)
 	if err != nil {
-		if inst.mod.IsClosed() {
-			inst.kill()
+		if errors.Is(err, errEnvRetired) {
+			return ModelScore{}, err
 		}
-		var re *LoRARejectError
-		if errors.As(err, &re) {
-			return ModelScore{}, fmt.Errorf("%w: %w", ErrFloatGuest, err)
+		return ModelScore{}, fmt.Errorf("wasm/runtime: lora adapter: %w", err)
+	}
+	defer f.releaseAdapter(env, rt)
+	tw := time.Now()
+	res := env.score(ctx, h, ids, FloatScoreTimeout())
+	perftrace.Span(ctx, "score_call", "", tw, 0)
+	if res.err != nil {
+		if ctx.Err() != nil && !errors.Is(res.err, errEnvRetired) {
+			return ModelScore{}, fmt.Errorf("wasm/runtime: foundation score stopped: %w", ctx.Err())
 		}
-		return ModelScore{}, f.classify(ctx, callCtx, limit, inst, "load_adapter", err)
+		return ModelScore{}, res.err
 	}
-	buf := make([]byte, 4*len(ids))
-	for i, id := range ids {
-		binary.LittleEndian.PutUint32(buf[4*i:], uint32(id))
+	if res.status == envStatusNoAdapter {
+		return ModelScore{}, fmt.Errorf("wasm/runtime: foundation: adapter %s was not resident (%s)", short(rt.hash), res.msg)
 	}
-	ptr, err := call1(callCtx, inst.mod, fnTgAlloc, uint64(uint32(len(buf))))
-	if err != nil || ptr == 0 {
-		return ModelScore{}, f.classify(ctx, callCtx, limit, inst, fnTgAlloc, err)
+	if res.status != envStatusOK {
+		return ModelScore{}, res.error("score")
 	}
-	if !inst.mod.Memory().Write(uint32(ptr), buf) {
-		return ModelScore{}, fmt.Errorf("wasm/runtime: foundation: writing %d token bytes failed", len(buf))
-	}
-	fn := inst.mod.ExportedFunction(fnScore)
-	res, err := fn.Call(callCtx, uint64(uint32(h)), uint64(uint32(ptr)), uint64(uint32(len(ids))))
-	_, _ = call1(callCtx, inst.mod, fnTgFree, uint64(uint32(ptr)), uint64(uint32(len(buf))))
-	if m := inst.mod.Memory(); m != nil {
-		f.notePeak(uint64(m.Size()))
-	}
-	if err != nil {
-		return ModelScore{}, f.classify(ctx, callCtx, limit, inst, fnScore, err)
-	}
-	if len(res) == 0 {
-		return ModelScore{}, fmt.Errorf("%w: score returned nothing", ErrFloatGuest)
-	}
-	v := int64(res[0])
-	if v < 0 {
-		return ModelScore{}, fmt.Errorf("%w: score status %d: %s", ErrFloatGuest, v, inst.message(callCtx))
-	}
-	return NewModelScoreFromBits(uint32(v))
+	return NewModelScoreFromBits(res.bits)
 }
 
-// classify turns a failed engine call into the error classes the scorers
-// read: the caller's context ending is ours; a timed-out score is the
-// adapter's (ErrFloatGuest + ErrScoreTimeout); a trap is the adapter's. All
-// three leave the instance unusable, so it is killed and rebuilt lazily.
-func (f *Foundation) classify(ctx, callCtx context.Context, limit time.Duration, inst *foundationInstance, what string, err error) error {
-	inst.kill()
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return fmt.Errorf("wasm/runtime: foundation score stopped: %w", ctxErr)
-	}
-	if callCtx.Err() != nil {
-		return fmt.Errorf("%w: %w: %s did not finish within %s (%s)", ErrFloatGuest, ErrScoreTimeout, what, limit, ScoreTimeoutEnv)
-	}
-	var exit *sys.ExitError
-	if errors.As(err, &exit) {
-		return fmt.Errorf("%w: engine exited with code %d%s", ErrFloatGuest, exit.ExitCode(), tail(inst.stderr))
-	}
-	return fmt.Errorf("%w: %s: %v%s", ErrFloatGuest, what, err, tail(inst.stderr))
-}
-
-// unload drops rt from every instance (waiting for in-flight scores).
+// unload drops rt from the resident cache.
 func (f *Foundation) unload(rt *LoRARuntime) {
 	f.mu.Lock()
-	closed := f.closed
-	n := len(f.all)
-	f.mu.Unlock()
-	if closed {
-		return
+	env := f.env
+	r, ok := f.adapters[rt]
+	if ok && r.pins == 0 && env != nil {
+		delete(f.adapters, rt)
+		f.resBytes -= r.bytes
+	} else {
+		ok = false // in use: evicted by the bound later (its runtime is closed, never scored again)
 	}
-	for i := 0; i < n; i++ {
-		inst := <-f.free
-		if !inst.dead {
-			if d, ok := inst.handles[rt]; ok {
-				_, _ = call1(context.Background(), inst.mod, fnUnloadAdapter, uint64(uint32(d.handle)))
-				delete(inst.handles, rt)
-				inst.bytes -= d.bytes
-			}
-		}
-		f.free <- inst
+	f.mu.Unlock()
+	if ok && r.err == nil {
+		f.ctlMu.Lock()
+		_, _ = env.control(envOpUnload, r.handle, nil, FloatScoreTimeout())
+		f.ctlMu.Unlock()
 	}
 }
 
-// Close releases every instance and the runtime. Idempotent.
+// Close stops the environment and frees it. Idempotent.
 func (f *Foundation) Close(ctx context.Context) error {
 	if f == nil {
 		return nil
@@ -985,35 +931,18 @@ func (f *Foundation) Close(ctx context.Context) error {
 		return nil
 	}
 	f.closed = true
-	n := len(f.all)
+	env := f.env
+	f.env = nil
 	f.mu.Unlock()
-	wait := time.NewTimer(foundationCloseWait)
-	defer wait.Stop()
-	for i := 0; i < n; i++ {
-		select {
-		case inst := <-f.free:
-			if inst.mod != nil {
-				inst.mod.Close(ctx) //nolint:errcheck
-			}
-		case <-wait.C:
-			// An abandoned call still holds a worker: leave the runtime to the
-			// process exit rather than close it under a running call.
-			log.Warn().Int("busy_workers", n-i).Dur("waited", foundationCloseWait).
-				Msg("[foundation] close: workers still busy; not waiting for them")
-			return nil
-		}
+	if env != nil {
+		env.close()
 	}
-	if f.wrt != nil {
-		return f.wrt.Close(ctx)
-	}
+	f.closeFiles()
 	return nil
 }
 
-// foundationCloseWait bounds how long Close waits for busy workers.
-var foundationCloseWait = 30 * time.Second
-
-// The process-wide active foundation: loaded once at startup (main.go) and
-// read by Stage 1, the installer and the loader. Nil when the node runs none.
+// The process-wide active foundation: loaded once at startup (main.go) and read by Stage 1,
+// the installer and the loader. Nil when the node runs none.
 var (
 	activeFoundationMu sync.RWMutex
 	activeFoundation   *Foundation

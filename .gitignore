@@ -8,3 +8,8 @@
 # Python
 __pycache__/
 *.pyc
+
+/.venv/
+/foundation/
+/adapterbuild
+/adapterexec

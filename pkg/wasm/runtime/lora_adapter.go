@@ -13,52 +13,53 @@ import (
 	"strings"
 )
 
-// A LoRA delta package is the Evaluator adapter for the shared Foundation
-// Model (abi "lora-v1"): a standard safetensors file (the container PEFT
-// writes) holding the LoRA A/B matrices of every target linear and the reward
-// head, never base weights. Layout: u64 LE header length | JSON header | raw
-// tensor bytes; the header maps tensor names to {dtype, shape, data_offsets}
-// and carries the package fields in its "__metadata__" string map. The
-// tensors must tile the data exactly (contiguous by offset, nothing left).
-// Its identity is its keccak256, like any registered artifact (wasm_hash).
-// Writer: the kit's float_runtime/export_adapter.py; the engine re-checks it
-// in the guest.
+// A LoRA delta package is the Evaluator adapter for the shared Foundation Model (abi
+// "lora-v2"): a standard safetensors file (the container PEFT writes) holding the LoRA A/B
+// matrices of the targets it trained and the 2-class scoring head, never base weights.
+// Layout: u64 LE header length | JSON header | raw tensor bytes; the header maps tensor names
+// to {dtype, shape, data_offsets} and carries the package fields in its "__metadata__" string
+// map. The tensors must tile the data exactly (contiguous by offset, nothing left). Its
+// identity is its keccak256, like any registered artifact (wasm_hash). Writer:
+// tools/minicheck/export_adapter.py (from a PEFT checkpoint of MiniCheck-DeBERTa-v3-Large);
+// the engine re-checks every rule in the guest.
 //
-// Metadata (every value a string): format_version "1", abi "lora-v1", class,
-// intent, foundation_hash, foundation_version, tokenizer_hash, rank, alpha,
-// target_modules (a JSON array string), max_tokens, optional training (a JSON
-// string), optional "x-*" extension keys (ignored).
+// Metadata (every value a string): format_version "2", abi "lora-v2", class, intent,
+// foundation_hash, foundation_version, tokenizer_hash, rank, alpha, target_modules (a JSON
+// array of the foundation's target names, a non-empty subset of the spec's targets, e.g.
+// ["attn.query","attn.value"]), max_tokens, optional training (a JSON string), optional "x-*"
+// extension keys (ignored).
 //
-// Tensors (dtype F32), for a foundation with L layers, hidden size H and rank
-// r <= R_MAX:
+// Tensors (dtype F32), for a foundation with L layers, hidden size H, C head classes and rank
+// r <= R_MAX, for every trained target t only:
 //
-//	lora.<l>.<target>.A   [in, r]      target in LoRATargets, l in 0..L-1
-//	lora.<l>.<target>.B   [r, out]     (pre-transposed: x.A.B needs no Transpose)
-//	head.weight           [H, 1]
-//	head.bias             [1]
+//	lora.<l>.<t>.A   [in, r]      l in 0..L-1
+//	lora.<l>.<t>.B   [r, out]     (pre-transposed: x.A.B needs no Transpose)
+//	head.weight      [H, C]       (C from the foundation graph; MiniCheck: 2, score logit[1] - logit[0])
+//	head.bias        [C]
+//
+// The engine pads A/B to R_MAX with zeros, feeds untrained targets a shared zero branch and
+// scales by alpha/r, so a delta of any rank and target subset runs on the one graph.
+// lora-v1 (the ModernBERT foundation) is refused with bad_abi: re-export the adapter for the
+// MiniCheck foundation.
 const (
-	LoRAFormatVersion = 1
-	LoRAABI           = "lora-v1"
+	LoRAFormatVersion = 2
+	LoRAABI           = "lora-v2"
 	// LoRAFileExt is the extension a delta package is stored and served under.
 	LoRAFileExt = ".safetensors"
 	// LoRADType is the only tensor dtype a package may carry.
 	LoRADType = "F32"
 	// LoRARMax is the largest rank this node's foundation graphs hold.
 	LoRARMax = 16
-	// LoRADefaultMaxBytes caps a package (ADAPTER_LORA_MAX_BYTES overrides it
-	// at fetch time). A real ModernBERT-base r=8 delta is 6.8 MB.
+	// LoRAMaxHeadClasses bounds the scoring head width a foundation graph may declare
+	// (MiniCheck: 2, unsupported/supported; the graph itself turns the logits into the score).
+	LoRAMaxHeadClasses = 8
+	// LoRADefaultMaxBytes caps a package (ADAPTER_LORA_MAX_BYTES overrides it at fetch time).
+	// A MiniCheck-DeBERTa-v3-Large r=16 query+value delta is 6.3 MB; every target at r=16
+	// is 12.6 MB.
 	LoRADefaultMaxBytes int64 = 64 << 20
 	loraPreamble              = 8
 	loraMaxHeaderBytes        = 1 << 20
 )
-
-// LoRATargetModules are the PEFT module names an adapter may train (the
-// metadata's target_modules). "Wo" names both attn.Wo and mlp.Wo, as PEFT
-// matches by suffix.
-var LoRATargetModules = []string{"Wi", "Wo", "Wqkv"}
-
-// LoRATargets are the target linears of every layer, as the graph names them.
-var LoRATargets = []string{"attn.Wqkv", "attn.Wo", "mlp.Wi", "mlp.Wo"}
 
 // Rejection reasons a delta package can fail with (Stage 1 and load).
 const (
@@ -144,6 +145,21 @@ type FoundationSpec struct {
 	NumLayers  int               `json:"num_layers"`
 	MaxTokens  int               `json:"max_tokens,omitempty"`
 	Targets    map[string][2]int `json:"targets"` // target -> [in, out]
+	// HeadClasses is the scoring head width (2).
+	HeadClasses int `json:"head_classes"`
+	VocabSize   int `json:"vocab_size,omitempty"`
+	Lanes       int `json:"lanes,omitempty"`
+	Inputs      int `json:"inputs,omitempty"`
+}
+
+// TargetNames are the spec's targets, sorted.
+func (s FoundationSpec) TargetNames() []string {
+	out := make([]string, 0, len(s.Targets))
+	for t := range s.Targets {
+		out = append(out, t)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Check reports why s is not a usable layout.
@@ -151,11 +167,16 @@ func (s FoundationSpec) Check() error {
 	if s.RMax <= 0 || s.RMax > LoRARMax || s.HiddenSize <= 0 || s.NumLayers <= 0 {
 		return fmt.Errorf("foundation spec: r_max %d (node max %d), hidden %d, layers %d", s.RMax, LoRARMax, s.HiddenSize, s.NumLayers)
 	}
-	for _, t := range LoRATargets {
-		d, ok := s.Targets[t]
-		if !ok || d[0] <= 0 || d[1] <= 0 {
-			return fmt.Errorf("foundation spec: target %s missing or empty", t)
+	if len(s.Targets) == 0 {
+		return fmt.Errorf("foundation spec: no LoRA targets")
+	}
+	for t, d := range s.Targets {
+		if t == "" || d[0] <= 0 || d[1] <= 0 {
+			return fmt.Errorf("foundation spec: target %q empty", t)
 		}
+	}
+	if s.HeadClasses < 1 || s.HeadClasses > LoRAMaxHeadClasses {
+		return fmt.Errorf("foundation spec: head_classes %d (1..%d)", s.HeadClasses, LoRAMaxHeadClasses)
 	}
 	return nil
 }
@@ -337,11 +358,14 @@ func ParseLoRAAdapter(b []byte, want LoRAExpect) (*LoRAAdapter, error) {
 }
 
 func checkLoRAHeader(h *LoRAHeader, want LoRAExpect) error {
+	if h.ABI == "lora-v1" {
+		return loraReject(LoRAReasonBadABI, "abi %q, this node runs %q%s", h.ABI, LoRAABI, loraMigrationNote(h.ABI))
+	}
 	if h.FormatVersion != LoRAFormatVersion {
 		return loraReject(LoRAReasonBadVersion, "format_version %d, this node reads %d", h.FormatVersion, LoRAFormatVersion)
 	}
 	if h.ABI != LoRAABI {
-		return loraReject(LoRAReasonBadABI, "abi %q, this node runs %q", h.ABI, LoRAABI)
+		return loraReject(LoRAReasonBadABI, "abi %q, this node runs %q%s", h.ABI, LoRAABI, loraMigrationNote(h.ABI))
 	}
 	if want.FoundationHash == "" {
 		return loraReject(LoRAReasonNoFoundation, "this node runs no Foundation Model (FOUNDATION_MODEL_PATH unset)")
@@ -379,9 +403,8 @@ func checkLoRAHeader(h *LoRAHeader, want LoRAExpect) error {
 	}
 	seen := map[string]bool{}
 	for _, m := range h.TargetModules {
-		i := sort.SearchStrings(LoRATargetModules, m)
-		if i >= len(LoRATargetModules) || LoRATargetModules[i] != m || seen[m] {
-			return loraReject(LoRAReasonBadTargetModule, "target module %q (allowed, once each: %s)", m, strings.Join(LoRATargetModules, ", "))
+		if _, ok := want.Spec.Targets[m]; !ok || seen[m] {
+			return loraReject(LoRAReasonBadTargetModule, "target module %q (allowed, once each: %s)", m, strings.Join(want.Spec.TargetNames(), ", "))
 		}
 		seen[m] = true
 	}
@@ -394,13 +417,24 @@ func checkLoRAHeader(h *LoRAHeader, want LoRAExpect) error {
 	return nil
 }
 
-// LoRAExpectedShapes is the exact tensor set a package of rank r must carry
-// for spec, in canonical (table) order.
-func LoRAExpectedShapes(rank int, s FoundationSpec) ([]string, map[string][]int) {
-	names := make([]string, 0, 2*len(LoRATargets)*s.NumLayers+2)
-	shapes := make(map[string][]int, 2*len(LoRATargets)*s.NumLayers+2)
+// loraMigrationNote explains a refused older package format.
+func loraMigrationNote(abi string) string {
+	if abi == "lora-v1" {
+		return " (lora-v1 adapters were trained on the retired ModernBERT foundation; retrain or re-export for MiniCheck-DeBERTa-v3-Large with tools/minicheck/export_adapter.py)"
+	}
+	return ""
+}
+
+// LoRAExpectedShapes is the exact tensor set a package of rank r training targets must
+// carry for spec, in canonical (table) order: every layer's trained targets in sorted target
+// order, then the head.
+func LoRAExpectedShapes(rank int, targets []string, s FoundationSpec) ([]string, map[string][]int) {
+	ts := append([]string(nil), targets...)
+	sort.Strings(ts)
+	names := make([]string, 0, 2*len(ts)*s.NumLayers+2)
+	shapes := make(map[string][]int, 2*len(ts)*s.NumLayers+2)
 	for l := 0; l < s.NumLayers; l++ {
-		for _, t := range LoRATargets {
+		for _, t := range ts {
 			d := s.Targets[t]
 			a, b := fmt.Sprintf("lora.%d.%s.A", l, t), fmt.Sprintf("lora.%d.%s.B", l, t)
 			names = append(names, a, b)
@@ -409,13 +443,13 @@ func LoRAExpectedShapes(rank int, s FoundationSpec) ([]string, map[string][]int)
 		}
 	}
 	names = append(names, "head.weight", "head.bias")
-	shapes["head.weight"] = []int{s.HiddenSize, 1}
-	shapes["head.bias"] = []int{1}
+	shapes["head.weight"] = []int{s.HiddenSize, s.HeadClasses}
+	shapes["head.bias"] = []int{s.HeadClasses}
 	return names, shapes
 }
 
 func checkLoRATensors(h *LoRAHeader, s FoundationSpec, data []byte) error {
-	_, want := LoRAExpectedShapes(h.Rank, s)
+	_, want := LoRAExpectedShapes(h.Rank, h.TargetModules, s)
 	if len(h.Tensors) != len(want) {
 		return loraReject(LoRAReasonBadShape, "%d tensors, the foundation needs %d", len(h.Tensors), len(want))
 	}

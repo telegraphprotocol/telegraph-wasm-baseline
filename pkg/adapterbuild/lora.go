@@ -37,7 +37,7 @@ type FoundationFile struct {
 
 // Spec is the foundation's LoRA layout in the node's form.
 func (f FoundationFile) Spec() wasmrt.FoundationSpec {
-	return wasmrt.FoundationSpec{RMax: f.RMax, HiddenSize: f.HiddenSize, NumLayers: f.NumLayers, Targets: f.Targets}
+	return wasmrt.FoundationSpec{RMax: f.RMax, HiddenSize: f.HiddenSize, NumLayers: f.NumLayers, Targets: f.Targets, HeadClasses: 2, VocabSize: 128100, MaxTokens: 512}
 }
 
 // LoadFoundationFile reads foundation.json.
@@ -50,9 +50,19 @@ func LoadFoundationFile(path string) (FoundationFile, error) {
 	if err := json.Unmarshal(b, &f); err != nil {
 		return f, fmt.Errorf("adapterbuild: foundation %s: %w", path, err)
 	}
-	if f.FoundationHash == "" || f.TokenizerHash == "" {
-		return f, fmt.Errorf("adapterbuild: foundation %s names no foundation_hash / tokenizer_hash", path)
+	var manifest wasmrt.FoundationManifest
+	if err := json.Unmarshal(b, &manifest); err != nil {
+		return f, err
 	}
+	if manifest.Format != "tg-foundation-v3" || manifest.Model != "lytang/MiniCheck-DeBERTa-v3-Large" || manifest.MaxTokens != 512 {
+		return f, fmt.Errorf("adapterbuild: use the released 512-token MiniCheck foundation manifest")
+	}
+	sum := sha256.Sum256(b)
+	f.FoundationHash = hex.EncodeToString(sum[:])
+	f.FoundationVersion = "minicheck-deberta-v3-large"
+	f.TokenizerHash = manifest.TokenizerSHA256
+	f.RMax, f.NumLayers, f.HiddenSize = 16, 24, 1024
+	f.Targets = map[string][2]int{"attn.query": {1024, 1024}, "attn.key": {1024, 1024}, "attn.value": {1024, 1024}, "attn.out": {1024, 1024}}
 	if err := f.Spec().Check(); err != nil {
 		return f, fmt.Errorf("adapterbuild: foundation %s: %w", path, err)
 	}
@@ -179,7 +189,7 @@ func CheckLoRA(ctx context.Context, req LoRAReq, logf Logf) (LoRAArtifact, LoRAM
 	ver := LoRAVerification{Stage1: true}
 	if req.ModelPath != "" || req.EnginePath != "" {
 		if req.ModelPath == "" || req.EnginePath == "" {
-			return LoRAArtifact{}, man, errors.New("adapterbuild lora: --foundation-onnx and --engine go together")
+			return LoRAArtifact{}, man, errors.New("adapterbuild lora: --score requires --engine (or use legacy --foundation-onnx with --engine)")
 		}
 		eh := req.EngineHash
 		if eh == "" {
@@ -190,8 +200,8 @@ func CheckLoRA(ctx context.Context, req LoRAReq, logf Logf) (LoRAArtifact, LoRAM
 			eh = s
 		}
 		start := time.Now()
-		f, err := wasmrt.LoadFoundation(ctx, wasmrt.FoundationConfig{ModelPath: req.ModelPath, ModelHash: fnd.FoundationHash,
-			Version: fnd.FoundationVersion, EnginePath: req.EnginePath, EngineHash: eh, PoolSize: 1, TokenizerSH: fnd.TokenizerHash})
+		f, err := wasmrt.LoadFoundation(ctx, wasmrt.FoundationConfig{ModelPath: req.FoundationPath, ModelHash: fnd.FoundationHash,
+			Version: fnd.FoundationVersion, EnginePath: req.EnginePath, EngineHash: eh, Lanes: 1, TokenizerSH: fnd.TokenizerHash})
 		if err != nil {
 			return LoRAArtifact{}, man, fmt.Errorf("adapterbuild lora: %w", err)
 		}
@@ -203,7 +213,7 @@ func CheckLoRA(ctx context.Context, req LoRAReq, logf Logf) (LoRAArtifact, LoRAM
 		defer rt.Close(context.Background())
 		ids := req.Input
 		if len(ids) == 0 {
-			ids = DefaultVerifyInput
+			ids = []int64{1, 100, 200, 300, 2}
 		}
 		var first wasmrt.ModelScore
 		for i := 0; i < 2; i++ {
@@ -218,7 +228,7 @@ func CheckLoRA(ctx context.Context, req LoRAReq, logf Logf) (LoRAArtifact, LoRAM
 			}
 		}
 		ver = LoRAVerification{Stage1: true, Loaded: true, ScoreHex: first.Hex(), Repeats: 2,
-			Seconds: fmt.Sprintf("%.3f", time.Since(start).Seconds()), InputName: "default"}
+			Seconds: fmt.Sprintf("%.3f", time.Since(start).Seconds()), InputName: "provided-or-smoke"}
 		logf("loaded on the foundation and scored twice: %s", first)
 	}
 
@@ -234,7 +244,7 @@ func CheckLoRA(ctx context.Context, req LoRAReq, logf Logf) (LoRAArtifact, LoRAM
 		Intent: req.Intent, Class: class, ABI: h.ABI, Foundation: FoundationRef{Hash: h.FoundationHash, Version: h.FoundationVersion},
 		TokenizerHash: h.TokenizerHash, Rank: h.Rank, Alpha: h.Alpha, TargetModules: h.TargetModules, MaxTokens: h.MaxTokens,
 		Tensors: len(h.Tensors), DeltaBytes: a.DeltaBytes,
-		Package: FileRef{File: filepath.Base(req.PackagePath), SHA256: art.SHA256, Bytes: art.Bytes},
+		Package:   FileRef{File: filepath.Base(req.PackagePath), SHA256: art.SHA256, Bytes: art.Bytes},
 		Keccak256: art.Keccak256, Training: h.Training, Verification: ver, BuiltAt: time.Now().UTC().Format(time.RFC3339),
 	}
 	mb, _ := json.MarshalIndent(man, "", "  ")

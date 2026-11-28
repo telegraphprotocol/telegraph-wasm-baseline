@@ -1,18 +1,9 @@
 #!/usr/bin/env python3
 """Train a scoring adapter for a judgment or hybrid intent.
 
-The first step of the Evaluator adapter pipeline. It fine-tunes a LoRA Bradley-Terry
-reward model on ModernBERT-base from preference pairs (a prompt, a better answer,
-a worse answer) and writes the adapter (and its reward head) to disk. The other steps:
-
-    1. train      python -m float_runtime.train_adapter --intent X --data pairs.jsonl --out runs/X
-    2. export     python -m float_runtime.export_adapter --run runs/X --intent X --class judgment \
-                      --foundation foundation/foundation.json
-    3. check      go run ./cmd/adapterbuild lora --intent X --package runs/X/X.safetensors --out runs/X \
-                      --foundation foundation/foundation.json
-    4. register   registerWasm(keccak256, url, "X", feeAddress) with runs/X/X.safetensors
-
-Run every step from the root of this repository.
+Train plain attention LoRA on the pinned MiniCheck base with a saved two-class head.
+Export using tools/minicheck/export_adapter.py, then validate with adapterbuild.
+Follow the root README for the complete supported 512-token workflow.
 
 Input
 -----
@@ -29,7 +20,7 @@ answers are whole miner response bodies, because that is what the node scores.
 
 What the node fixes, and so this script fixes
 ---------------------------------------------
-- Backbone: ModernBERT only. The node ships one tokenizer (ModernBERT's), so a
+- Backbone: MiniCheck only. The node ships one tokenizer (MiniCheck's), so a
   model trained on another tokenizer cannot be scored.
   The base model's tokenizer is checked against the node's conformance vectors.
 - Input text: "### Task:\\n<prompt>\\n\\n### Answer:\\n<answer>", the node's
@@ -39,7 +30,7 @@ What the node fixes, and so this script fixes
   512 unless the package says less, always keeping the closing [SEP] -- the same
   truncation the Hugging Face tokenizer does here. So --max-length defaults to 512.
   If you train shorter (e.g. to fit a small GPU), package with
-  `adapterbuild --max-tokens <same value>` so the node scores exactly what the model
+  `export_adapter.py --max-tokens <same value>` so the node scores exactly what the model
   learned from; above 512 is pointless, the node never sends more.
 
 Two gates
@@ -84,7 +75,8 @@ logging.basicConfig(
 )
 log = logging.getLogger("train_adapter")
 
-DEFAULT_BASE = "answerdotai/ModernBERT-base"
+DEFAULT_BASE = "lytang/MiniCheck-DeBERTa-v3-Large"
+BASE_REVISION = "2f2d01a54fa022a7ffadb76260e1ea8bc88c82bb"
 NODE_MAX_LEN = 512  # the node's runtime.MaxFloatMaxTokens (= DefaultFloatMaxTokens)
 
 # The node's tokenizer conformance vectors (Telegraph pkg/wasm/tokenizer/testdata).
@@ -107,7 +99,7 @@ class Hyperparams:
     # Small rank, dropout and weight decay: preference datasets are small and a
     # reward model memorises a tell long before it learns the task.
     lora_rank: int = 8
-    lora_alpha: int = 32
+    lora_alpha: int = 16
     lora_dropout: float = 0.1
     epochs: int = 3
     lr: float = 1e-4
@@ -235,7 +227,7 @@ def split_pairs(pairs, eval_frac, seed):
 
 def render(prompt: str, answer: str) -> str:
     """The node's RenderForJudgment (Telegraph pkg/wasm/tokenizer/render.go), character for
-    character. ModernBERT has no chat template, so this is the only template."""
+    character. MiniCheck has no chat template, so this is the only template."""
     return f"### Task:\n{prompt}\n\n### Answer:\n{answer}"
 
 
@@ -400,12 +392,10 @@ def check_tokenizer(tok) -> None:
     """Refuse a base model whose tokenizer does not produce the node's token ids. The
     node tokenises with its own copy, so a mismatch trains on ids it never sends."""
     if not TOKENIZER_VECTORS.exists():
-        log.warning("tokenizer vectors not found at %s: skipping the tokenizer check",
-                    TOKENIZER_VECTORS)
-        return
+        raise TrainError(f"required tokenizer vectors missing: {TOKENIZER_VECTORS}")
     vectors = json.loads(TOKENIZER_VECTORS.read_text(encoding="utf-8"))["vectors"]
     for v in vectors:
-        got = tok(v["text"], add_special_tokens=v["add_special_tokens"])["input_ids"]
+        got = tok(v["text"], add_special_tokens=v["add_special_tokens"], truncation=True, max_length=512)["input_ids"]
         if list(got) != list(v["ids"]):
             raise TrainError(
                 f"the base model's tokenizer disagrees with the node's on {v['text'][:60]!r} "
@@ -437,23 +427,25 @@ class PairCollator:
 
 
 def build_model(base_model: str, hp: Hyperparams):
-    """ModernBERT with a one-logit sequence-classification head and LoRA on the
+    """MiniCheck with a two-class sequence-classification head and LoRA on the
     attention and MLP projections. The head is trained in full (modules_to_save)
     and exported with the deltas (export_adapter)."""
     import torch
     from peft import LoraConfig, TaskType, get_peft_model
     from transformers import AutoConfig, AutoModelForSequenceClassification, AutoTokenizer
 
-    cfg = AutoConfig.from_pretrained(base_model)
-    if (getattr(cfg, "model_type", "") or "").lower() != "modernbert":
-        raise TrainError(f"{base_model} is a '{cfg.model_type}' model: the node runs ModernBERT "
+    if base_model != DEFAULT_BASE:
+        raise TrainError(f"use the pinned base model {DEFAULT_BASE}")
+    cfg = AutoConfig.from_pretrained(base_model, revision=BASE_REVISION)
+    if (getattr(cfg, "model_type", "") or "").lower() != "deberta-v2":
+        raise TrainError(f"{base_model} is a '{cfg.model_type}' model: the node runs MiniCheck "
                          f"only (use {DEFAULT_BASE})")
-    tok = AutoTokenizer.from_pretrained(base_model)
+    tok = AutoTokenizer.from_pretrained(base_model, revision=BASE_REVISION)
     check_tokenizer(tok)
     dtype = (torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported()
              else torch.float32)
     model = AutoModelForSequenceClassification.from_pretrained(
-        base_model, num_labels=1, torch_dtype=dtype, attn_implementation="eager")
+        base_model, revision=BASE_REVISION, num_labels=2, torch_dtype=torch.float32, attn_implementation="eager")
     if tok.pad_token_id is None:
         raise TrainError(f"{base_model}'s tokenizer has no pad token")
     model.config.pad_token_id = tok.pad_token_id
@@ -465,9 +457,9 @@ def build_model(base_model: str, hp: Hyperparams):
         r=hp.lora_rank,
         lora_alpha=hp.lora_alpha,
         lora_dropout=hp.lora_dropout,
-        target_modules=["Wqkv", "Wo", "Wi"],
+        target_modules=["query_proj", "value_proj"],
         bias="none",
-        modules_to_save=["score", "classifier"],
+        modules_to_save=["classifier"],
     )
     model = get_peft_model(model, lora)
     if hp.grad_checkpointing:
@@ -479,7 +471,8 @@ def build_model(base_model: str, hp: Hyperparams):
 
 
 def _reward(model, ids, mask):
-    return model(input_ids=ids, attention_mask=mask).logits.squeeze(-1)
+    logits = model(input_ids=ids, attention_mask=mask).logits
+    return logits[:, 1] - logits[:, 0]
 
 
 def bt_loss(rc, rr, margin):
@@ -544,18 +537,18 @@ def evaluate(model, tok, pairs, hp: Hyperparams, train_negatives: Optional[set] 
 
 
 def save_reward_head(model, adapter_dir: Path) -> None:
-    """Write the reward head (the one-logit classifier: weight [1, H], bias [1]) next to the
+    """Write the reward head (the two-class classifier: weight [2, H], bias [2]) next to the
     PEFT adapter as reward_head.pt. PEFT saves it too (modules_to_save), but the delta
     package (export_adapter) must never depend on PEFT's naming of it."""
     import torch
     head = None
     for name, m in model.named_modules():
-        if isinstance(m, torch.nn.Linear) and m.out_features == 1 and (
+        if isinstance(m, torch.nn.Linear) and m.out_features == 2 and (
                 name.endswith("classifier") or name.endswith("classifier.modules_to_save.default")
                 or name.endswith("score")):
             head = m
     if head is None:
-        raise TrainError("no one-logit classifier head found to save as reward_head.pt")
+        raise TrainError("no two-class classifier head found to save as reward_head.pt")
     sd = {"weight": head.weight.detach().float().cpu()}
     if head.bias is not None:
         sd["bias"] = head.bias.detach().float().cpu()
@@ -567,11 +560,11 @@ def foundation_record(base_model: str) -> dict:
     and of its tokenizer.json (the node's pinned tokenizer digest), for the run record and
     the delta package."""
     import hashlib
-    out = {"base_model": base_model}
+    out = {"base_model": base_model, "base_revision": BASE_REVISION}
     try:
         from huggingface_hub import hf_hub_download
         for key, fname in (("base_model_sha256", "model.safetensors"), ("tokenizer_sha256", "tokenizer.json")):
-            p = Path(base_model) / fname if Path(base_model).is_dir() else Path(hf_hub_download(base_model, fname))
+            p = Path(base_model) / fname if Path(base_model).is_dir() else Path(hf_hub_download(base_model, fname, revision=BASE_REVISION))
             h = hashlib.sha256()
             with open(p, "rb") as f:
                 for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -684,7 +677,7 @@ def train(base_model, train_pairs, val_pairs, adapter_dir: Path, hp: Hyperparams
 def build_argparser() -> argparse.ArgumentParser:
     hp = Hyperparams()
     p = argparse.ArgumentParser(
-        description="Train a ModernBERT LoRA reward-model adapter for a judgment or hybrid "
+        description="Train a MiniCheck LoRA reward-model adapter for a judgment or hybrid "
                     "intent. Export the result with float_runtime.export_adapter.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -703,7 +696,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--rejected-col", default=None)
     p.add_argument("--hf-token", default=None, help="for private datasets (else env HF_TOKEN)")
     p.add_argument("--base-model", default=DEFAULT_BASE,
-                   help="must be ModernBERT with the node's tokenizer")
+                   help="must be MiniCheck with the node's tokenizer")
     p.add_argument("--out", default=None, help="output directory (default runs/<INTENT>)")
     p.add_argument("--config", default=None,
                    help="YAML/JSON hyperparameters; flags below override it")
@@ -740,9 +733,10 @@ def resolve_hyperparams(args) -> Hyperparams:
         v = getattr(args, f.name, None)
         if v is not None:
             setattr(hp, f.name, v)
-    if hp.max_length > NODE_MAX_LEN:
-        log.warning("--max-length %d is above the %d tokens the node scores: the model will "
-                    "learn from text it never sees at scoring time", hp.max_length, NODE_MAX_LEN)
+    if not 1 <= hp.max_length <= NODE_MAX_LEN:
+        raise TrainError("--max-length must be 1..512")
+    if not 1 <= hp.lora_rank <= 16:
+        raise TrainError("--lora-rank must be 1..16")
     return hp
 
 
@@ -832,11 +826,12 @@ def main(argv=None) -> int:
         return 1
     max_tokens = "" if hp.max_length >= NODE_MAX_LEN else f" --max-tokens {hp.max_length}"
     deltapkg = (out / (args.intent + ".safetensors")).as_posix()
-    print("\nNext (shared Foundation Model, safetensors delta package):\n"
-          f"  python -m float_runtime.export_adapter --run {out.as_posix()} --intent {args.intent} "
-          f"--class <judgment|hybrid> --foundation <foundation.json>{max_tokens}\n"
-          f"  go run ./cmd/adapterbuild lora --intent {args.intent} --package {pkg} "
-          f"--foundation <foundation.json> --out {out.as_posix()}")
+    print("\nNext:\n"
+          f"  python tools/minicheck/export_adapter.py --peft {adapter_dir.as_posix()} "
+          f"--intent {args.intent} --class <judgment|hybrid> --manifest foundation/foundation.json "
+          f"--max-tokens {hp.max_length} --out {deltapkg}\n"
+          f"  go run ./cmd/adapterbuild lora --intent {args.intent} --package {deltapkg} "
+          f"--foundation foundation/foundation.json")
     return 0
 
 

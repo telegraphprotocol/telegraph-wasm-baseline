@@ -1,28 +1,16 @@
 {
-  "foundation_version": "tiny-stub-v1",
-  "foundation_hash": "dcaaee49c8f17d62c7da0b49783a328475e90c500c32856d725d65ef30a6e17b",
-  "onnx": "tiny_foundation.onnx",
-  "bytes": 10679,
-  "r_max": 16,
-  "num_layers": 2,
-  "hidden_size": 8,
-  "tokenizer_hash": "67bc76f8b9386efba1a761c1c8e5ad439fd0eaf1c2826e9dd1a205c7af4dc456",
-  "targets": {
-    "attn.Wqkv": [
-      8,
-      24
-    ],
-    "attn.Wo": [
-      8,
-      8
-    ],
-    "mlp.Wi": [
-      8,
-      24
-    ],
-    "mlp.Wo": [
-      12,
-      8
-    ]
-  }
+  "format": "tg-foundation-v3",
+  "model": "lytang/MiniCheck-DeBERTa-v3-Large",
+  "revision": "2f2d01a54fa022a7ffadb76260e1ea8bc88c82bb",
+  "layout": "lora-v2/deberta-v2",
+  "precision": "f32",
+  "graph": "foundation.onnx",
+  "graph_sha256": "d59b85650bd3a31f4b29e6c23693336bd5a30674dc6431ea86905b9274b4f46f",
+  "weights": "foundation.onnx.data",
+  "weights_sha256": "baeff68c6597be859e5b6a679ce06459277680c86b7487288ddbab1f925c0902",
+  "weights_bytes": 1740247040,
+  "tokenizer_sha256": "8bfb874b90f3b3ea9481289bf351eef77462f0935f526ea107f53789708cc5d4",
+  "vocab_size": 128100,
+  "max_tokens": 512,
+  "tokenizer": "tokenizer.json"
 }

@@ -1,0 +1,15 @@
+{
+  "format": "tg-foundation-v3",
+  "model": "telegraph/tiny-deberta-v2-test",
+  "revision": "tiny-v3",
+  "layout": "lora-v2/deberta-v2",
+  "precision": "f32",
+  "graph": "foundation.onnx",
+  "graph_sha256": "0cff8f673a450233ed125680d89e8d20659fdfa8e706d9dae516b22f5e292368",
+  "weights": "foundation.onnx.data",
+  "weights_sha256": "bb2939201e59b7ddb005f8f103cf96971e3fbe2fac3228fc3c38dfef74e34a82",
+  "weights_bytes": 4115584,
+  "tokenizer_sha256": "8bfb874b90f3b3ea9481289bf351eef77462f0935f526ea107f53789708cc5d4",
+  "vocab_size": 128100,
+  "max_tokens": 512
+}

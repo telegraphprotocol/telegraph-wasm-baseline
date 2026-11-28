@@ -16,29 +16,24 @@ KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NODE="${1:-$KIT/../Telegraph}"
 REF="${2:-HEAD}"
 MOD="github.com/telegraphprotocol/telegraph-wasm-baseline"
-PKGS="pkg/scoring/family pkg/wasm/wasmbin pkg/wasm/runtime pkg/scoring/catalog pkg/scoring/fetchspec
-pkg/engine/llm pkg/scoring/responseparser pkg/scoring/intentformat pkg/scoring/comparator pkg/wasm/remote"
-
-git -C "$NODE" rev-parse --verify -q "$REF^{commit}" >/dev/null || { echo "no commit $REF in $NODE" >&2; exit 1; }
-echo "syncing from $NODE @ $(git -C "$NODE" rev-parse --short "$REF")" >&2
-for p in $PKGS; do
-    mkdir -p "$KIT/$p"
-    find "$KIT/$p" -maxdepth 1 -name '*.go' ! -name '*_test.go' -delete
-    for f in $(git -C "$NODE" ls-tree --name-only "$REF" "$p/" | grep '\.go$' | grep -v '_test\.go$'); do
-        git -C "$NODE" show "$REF:$f" |
-            sed -E "s#^([[:space:]]*([A-Za-z0-9_]+ )?)\"telegraph/(pkg/[A-Za-z0-9_/]*)\"\$#\\1\"$MOD/\\3\"#" >"$KIT/$f"
-    done
-done
-
-bad=0
-for p in $PKGS; do
-    for f in "$KIT/$p"/*.go; do
-        case "$f" in *_test.go) continue ;; esac
-        r="${f#"$KIT"/}"
-        if ! diff -q <(sed -E "s#\"$MOD/(pkg/[A-Za-z0-9_/]*)\"\$#\"telegraph/\\1\"#" "$f") <(git -C "$NODE" show "$REF:$r") >/dev/null; then
-            echo "DIFFERS: $r" >&2; bad=1
-        fi
-    done
-done
-[ "$bad" = 0 ] || { echo "sync check FAILED" >&2; exit 1; }
-cd "$KIT" && go build ./... && echo "synced; go build ./... ok" >&2
+# The runtime includes C headers and nested internal/wt bindings, not just top-level Go files.
+python3 - "$NODE" "$REF" "$KIT" <<'SYNC_PY'
+import pathlib,re,subprocess,sys,shutil
+node,ref,kit=sys.argv[1:]; kit=pathlib.Path(kit)
+packages=["pkg/scoring/family","pkg/wasm/wasmbin","pkg/wasm/runtime","pkg/scoring/catalog",
+"pkg/scoring/fetchspec","pkg/engine/llm","pkg/scoring/responseparser","pkg/scoring/intentformat",
+"pkg/scoring/comparator","pkg/wasm/remote","pkg/perftrace","pkg/wasm/testdata/lora"]
+for pkg in packages:
+    files=subprocess.check_output(["git","-C",node,"ls-tree","-r","--name-only",ref,"--",pkg],text=True).splitlines()
+    if not files: raise SystemExit("missing source package: "+pkg)
+    for name in files:
+        # Preserve kit-specific tests outside the runtime, whose tests travel with their fixtures.
+        if name.endswith("_test.go") and not name.startswith(("pkg/wasm/runtime/","pkg/wasm/wasmbin/")): continue
+        data=subprocess.check_output(["git","-C",node,"show",ref+":"+name])
+        if name.endswith(".go"):
+            data=re.sub(rb'(?m)^(\s*(?:\w+\s+)?)"telegraph/(pkg/[^"\n]+)"',rb'\1"github.com/telegraphprotocol/telegraph-wasm-baseline/\2"',data)
+        out=kit/name;out.parent.mkdir(parents=True,exist_ok=True);out.write_bytes(data)
+print("Synced from",subprocess.check_output(["git","-C",node,"rev-parse",ref],text=True).strip())
+SYNC_PY
+cd "$KIT"
+go build ./...

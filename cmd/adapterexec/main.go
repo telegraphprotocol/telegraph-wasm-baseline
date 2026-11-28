@@ -8,7 +8,7 @@
 // (`--kind float`), on the node's own runtime (pkg/wasm/runtime) and wire
 // types (pkg/wasm/remote).
 //
-//	FOUNDATION_MODEL_PATH=foundation/foundation_lora_fp32.onnx FOUNDATION_MODEL_HASH=<sha256> \
+//	FOUNDATION_MODEL_PATH=foundation/foundation.json FOUNDATION_MODEL_HASH=<sha256> \
 //	FOUNDATION_ENGINE_WASM_PATH=foundation_engine.wasm FOUNDATION_ENGINE_WASM_HASH=<sha256> \
 //	  adapterexec --package runs/CODE_REVIEW/CODE_REVIEW.safetensors [--listen 127.0.0.1:8080]
 //
@@ -154,7 +154,21 @@ func load(ctx context.Context, pkgPath string) (*wasmrt.LoRARuntime, error) {
 	// package's digest. A package built for another tokenizer echoes it and is
 	// rejected by the node.
 	cfg.TokenizerSH = h.TokenizerHash
-	cfg.PoolSize = 1
+	if h.MaxTokens > 512 {
+		return nil, fmt.Errorf("this participant kit supports at most 512 tokens")
+	}
+	raw, err := os.ReadFile(cfg.ModelPath)
+	if err != nil {
+		return nil, err
+	}
+	var manifest wasmrt.FoundationManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return nil, err
+	}
+	if manifest.MaxTokens != 512 || manifest.Model != "lytang/MiniCheck-DeBERTa-v3-Large" {
+		return nil, fmt.Errorf("use the released 512-token MiniCheck foundation")
+	}
+	cfg.Lanes = 1
 	f, err := wasmrt.LoadFoundation(ctx, cfg)
 	if err != nil {
 		return nil, err

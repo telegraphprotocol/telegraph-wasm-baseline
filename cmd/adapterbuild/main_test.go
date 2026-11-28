@@ -92,7 +92,7 @@ func TestRunJSONOutput(t *testing.T) {
 		t.Fatalf("output values: %v", o)
 	}
 	man := o["manifest"].(map[string]any)
-	if man["keccak256"] != o["keccak256"] || man["abi"] != "lora-v1" {
+	if man["keccak256"] != o["keccak256"] || man["abi"] != "lora-v2" {
 		t.Fatalf("manifest inside output disagrees: %v", man)
 	}
 	if _, err := os.Stat(filepath.Join(out, "tiny_judgment.safetensors.manifest.json")); err != nil {

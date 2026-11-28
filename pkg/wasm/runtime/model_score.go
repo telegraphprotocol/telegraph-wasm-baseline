@@ -236,3 +236,8 @@ func fixedSigmoid(x int64) int64 {
 	}
 	return fixedDiv(fixedOne, fixedOne+fixedSafeExp(-x))
 }
+
+// SigmoidQ32 is the integer sigmoid of a fixed-point code (value * 2^32),
+// returning a Q32.32 value in [0, 2^32]. Exposed for calibrated conversions
+// (pkg/scoring/rankscore); it is the same function BasisPoints uses.
+func SigmoidQ32(code int64) int64 { return fixedSigmoid(code) }

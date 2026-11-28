@@ -120,10 +120,22 @@ func IsRetiredQ32(b []byte) bool {
 	if err != nil {
 		return false
 	}
-	if k, ok := names[comparatorExport]; ok && k == wasmbin.ExportFunc {
+	if hasComparatorExport(names) {
 		return false
 	}
 	return hasQ32Export(names)
+}
+
+func hasComparatorExport(names map[string]byte) bool {
+	k, ok := names[comparatorExport]
+	return ok && k == wasmbin.ExportFunc
+}
+
+// IsComparatorModule reports whether b exports the comparator ABI
+// (imw_score_deterministic): a deterministic checker, not a model adapter.
+func IsComparatorModule(b []byte) bool {
+	names, err := wasmbin.ExportNames(b)
+	return err == nil && hasComparatorExport(names)
 }
 
 // HasQ32Exports reports whether b is a bare .imwq or a module with any imwq_*

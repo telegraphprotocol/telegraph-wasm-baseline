@@ -20,6 +20,10 @@ const (
 	// specBufBytes is the size of the two-i64 spec buffer
 	// [comparator_code, tolerance] passed to the comparator.
 	specBufBytes = 16
+
+	// cmpPassFail mirrors comparator.CmpPassFail (that package imports this
+	// one, so it cannot be imported here).
+	cmpPassFail = 3
 )
 
 // DeterministicRuntime holds one instantiated comparator WASM module.
@@ -128,10 +132,11 @@ func (r *DeterministicRuntime) ScoreDeterministic(ctx context.Context, minerValu
 	if r.fnScore == nil {
 		return 0, fmt.Errorf("wasm/runtime: %s not exported", fnScoreDeterministic)
 	}
-	if truthValue == 0 {
+	if truthValue == 0 && spec[0] != cmpPassFail {
 		// RelTol divides by the truth value. A zero truth is a failure to
 		// fetch ground truth, not a statement that every miner is wrong, so
-		// it must not be scored.
+		// it must not be scored. PassFail is exempt: its domain is {0, 1} and
+		// 0 (false) is a real answer.
 		return 0, fmt.Errorf("wasm/runtime: truth value is zero; ground truth was not resolved")
 	}
 

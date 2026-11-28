@@ -93,6 +93,25 @@ func ReadU32(b []byte, off int) (uint32, int, error) {
 	return 0, 0, fmt.Errorf("wasmbin: LEB128 u32 longer than 5 bytes at offset %d", off)
 }
 
+// ReadU64 decodes an unsigned LEB128 u64 at b[off:], returning the value and bytes consumed.
+func ReadU64(b []byte, off int) (uint64, int, error) {
+	var v uint64
+	for i := 0; i < 10; i++ {
+		if off+i >= len(b) {
+			return 0, 0, fmt.Errorf("wasmbin: truncated LEB128 at offset %d", off)
+		}
+		c := b[off+i]
+		if i == 9 && c > 0x01 {
+			return 0, 0, fmt.Errorf("wasmbin: LEB128 u64 overflow at offset %d", off)
+		}
+		v |= uint64(c&0x7f) << (7 * i)
+		if c&0x80 == 0 {
+			return v, i + 1, nil
+		}
+	}
+	return 0, 0, fmt.Errorf("wasmbin: LEB128 u64 longer than 10 bytes at offset %d", off)
+}
+
 // AppendU32 appends v as a MINIMAL unsigned LEB128. Minimal encoding is what makes a rewritten
 // module a unique function of its inputs (wasm also accepts padded forms).
 func AppendU32(dst []byte, v uint32) []byte {
@@ -259,6 +278,10 @@ type Import struct {
 	Module string
 	Name   string
 	Kind   byte
+	// Limits of a memory or table import (flag bit 1: has max, bit 2: shared, bit 4: memory64).
+	Limits   Limits
+	Shared   bool
+	Memory64 bool
 }
 
 // Imports returns every import, in order, reading section headers only up to
@@ -312,22 +335,32 @@ func parseImports(p []byte) ([]Import, error) {
 		off += int(nl)
 		return s, nil
 	}
+	var lim Limits
+	var shared, mem64 bool
 	skipLimits := func() error {
+		lim, shared, mem64 = Limits{}, false, false
 		if off >= len(p) {
 			return fmt.Errorf("wasmbin: import limits truncated")
 		}
 		flag := p[off]
 		off++
-		if _, k, err := ReadU32(p, off); err != nil { // min
-			return err
-		} else {
-			off += k
+		if flag&^0x07 != 0 {
+			return fmt.Errorf("wasmbin: unsupported import limits flag 0x%02x", flag)
 		}
+		shared = flag&0x02 != 0
+		mem64 = flag&0x04 != 0
+		v, k, err := ReadU64(p, off) // min
+		if err != nil {
+			return err
+		}
+		lim.Min = v
+		off += k
 		if flag&0x01 != 0 { // has max
-			_, k, err := ReadU32(p, off)
+			v, k, err := ReadU64(p, off)
 			if err != nil {
 				return err
 			}
+			lim.Max, lim.HasMax = v, true
 			off += k
 		}
 		return nil
@@ -375,7 +408,11 @@ func parseImports(p []byte) ([]Import, error) {
 		default:
 			return nil, fmt.Errorf("wasmbin: import %s.%s has unknown kind 0x%02x", mod, name, kind)
 		}
-		out = append(out, Import{Module: mod, Name: name, Kind: kind})
+		im := Import{Module: mod, Name: name, Kind: kind}
+		if kind == ImportMemory || kind == ImportTable {
+			im.Limits, im.Shared, im.Memory64 = lim, shared, mem64
+		}
+		out = append(out, im)
 	}
 	if off != len(p) {
 		return nil, fmt.Errorf("wasmbin: %d trailing bytes in import section", len(p)-off)
@@ -429,11 +466,10 @@ func parseExports(p []byte) (map[string]byte, error) {
 	return out, nil
 }
 
-// Limits is a memory type's limits (§5.3.4). Only 32-bit, non-shared memories are
-// representable here; anything else is rejected by ParseMemory.
+// Limits is a memory type's limits (§5.3.4).
 type Limits struct {
-	Min    uint32
-	Max    uint32
+	Min    uint64
+	Max    uint64
 	HasMax bool
 }
 
@@ -456,13 +492,13 @@ func ParseMemory(p []byte) (Limits, error) {
 		return Limits{}, fmt.Errorf("wasmbin: unsupported memory limits flag 0x%02x (shared/memory64 not supported)", flag)
 	}
 	var l Limits
-	if l.Min, k, err = ReadU32(p, off); err != nil {
+	if l.Min, k, err = ReadU64(p, off); err != nil {
 		return Limits{}, err
 	}
 	off += k
 	if flag == 0x01 {
 		l.HasMax = true
-		if l.Max, k, err = ReadU32(p, off); err != nil {
+		if l.Max, k, err = ReadU64(p, off); err != nil {
 			return Limits{}, err
 		}
 		off += k
@@ -478,11 +514,11 @@ func EncodeMemory(l Limits) []byte {
 	out := AppendU32(nil, 1)
 	if l.HasMax {
 		out = append(out, 0x01)
-		out = AppendU32(out, l.Min)
-		return AppendU32(out, l.Max)
+		out = AppendU32(out, uint32(l.Min))
+		return AppendU32(out, uint32(l.Max))
 	}
 	out = append(out, 0x00)
-	return AppendU32(out, l.Min)
+	return AppendU32(out, uint32(l.Min))
 }
 
 // AppendSection appends a full section (id, minimal LEB128 size, payload) to dst.
