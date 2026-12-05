@@ -33,6 +33,12 @@ import (
 // Separator is the segment delimiter in canonical intent names.
 const Separator = "_"
 
+// Generic is the reserved key of the generic fallback: the foundation's own score,
+// installed by the node itself (no adapter is ever registered on it). It is never
+// a family: GENERIC_* intents do not inherit it by name, they reach it only through
+// the generic fallback (GENERIC_ADAPTER_FALLBACK, on by default).
+const Generic = "GENERIC"
+
 // Resolve returns the longest installed key that is intentID itself or a
 // "_"-delimited prefix of it. installed reports whether a key has an adapter.
 //
@@ -45,6 +51,9 @@ func Resolve(intentID string, installed func(string) bool) (key string, ok bool)
 	}
 	candidate := intentID
 	for {
+		if candidate == Generic && candidate != intentID {
+			return "", false // GENERIC has no "_", so nothing shorter is left
+		}
 		if installed(candidate) {
 			return candidate, true
 		}
@@ -60,10 +69,14 @@ func Resolve(intentID string, installed func(string) bool) (key string, ok bool)
 
 // IsChild reports whether intentID equals familyID or extends it with "_".
 // It is the single definition of "under the family" that Children and the
-// scorers share, so the separator rule cannot drift between them.
+// scorers share, so the separator rule cannot drift between them. GENERIC has
+// no children.
 func IsChild(familyID, intentID string) bool {
 	if familyID == "" || intentID == "" {
 		return false
+	}
+	if familyID == Generic {
+		return intentID == familyID
 	}
 	return intentID == familyID || strings.HasPrefix(intentID, familyID+Separator)
 }

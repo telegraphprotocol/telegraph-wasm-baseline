@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/telegraphprotocol/telegraph-wasm-baseline/pkg/scoring/catalog"
-	"github.com/telegraphprotocol/telegraph-wasm-baseline/pkg/scoring/comparator"
 	wasmrt "github.com/telegraphprotocol/telegraph-wasm-baseline/pkg/wasm/runtime"
 )
 
@@ -17,16 +16,15 @@ import (
 //     (catalog.LoadedClassCount() > 0), else the compiled-in classification
 //     (catalog.CompiledClassOf) — the builder normally runs offline;
 //   - deterministic / fact-checkable intents are refused: they are scored by the
-//     shared comparator module and never get a float adapter;
+//     node's built-in checker and never get a float adapter;
 //   - an intent the catalog does not know is refused;
 //   - an explicit class, when given, must agree — a mismatch is an error, never
 //     an override, because a package built for the wrong class is refused by
 //     every node at Stage 1.
 //
-// A node decides the class it demands from the intent's loaded comparator
-// spec (comparator.IsHybrid: a spec with a fusion block), which comes from its
-// database and is not available offline; the catalog classification is the
-// offline source of the same fact.
+// A node decides the class it demands from the intent's loaded spec (a spec with a
+// fusion block is hybrid), which comes from its database and is not available
+// offline; the catalog classification is the offline source of the same fact.
 func ResolveClass(intent, explicit string) (string, error) {
 	if intent == "" {
 		return "", fmt.Errorf("adapterbuild: intent is required")
@@ -34,11 +32,15 @@ func ResolveClass(intent, explicit string) (string, error) {
 	classOf, source := classSource()
 	c, ok := classOf(intent)
 	if !ok || c == catalog.ClassDeterministic {
-		if c == catalog.ClassDeterministic || comparator.IsDeterministic(intent) {
+		if c == catalog.ClassDeterministic {
 			return "", fmt.Errorf("adapterbuild: %s is a deterministic (fact-checkable) intent — it is scored by the "+
-				"shared comparator module and does not get a float adapter", intent)
+				"node's built-in checker and does not get a float adapter", intent)
 		}
-		return "", fmt.Errorf("adapterbuild: %s is not a judgment or hybrid intent in the %s — refusing to guess a class", intent, source)
+		// The offline catalog lists judgment and hybrid intents only, so it cannot tell a deterministic
+		// intent from a name it does not know: say both.
+		return "", fmt.Errorf("adapterbuild: %s is not a judgment or hybrid intent in the %s (a deterministic, "+
+			"fact-checkable intent is scored by the node's built-in checker and gets no adapter; otherwise the "+
+			"catalog does not know the name) — refusing to guess a class", intent, source)
 	}
 	var derived string
 	switch c {

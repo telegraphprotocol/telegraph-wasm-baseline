@@ -9,22 +9,32 @@ Input
 -----
 A JSONL file, one pair per line, in the same shape the evaluation pool takes:
 
-    {"prompt": "...", "chosen": "the better answer", "rejected": "the worse answer"}
+    {"prompt": "...", "truth": "the reference answer", "chosen": "the better answer", "rejected": "the worse answer"}
 
+`truth` (or `reference`) is the reference answer for the prompt. The node shows the judge the
+question, this reference and the answer, so every training row needs one. Rows without it are
+skipped and counted, unless --allow-no-reference is given (they are then trained on the older
+two-part input, which the node only uses for a question that has no reference).
 `label_kind` may be present; rows whose kind is not `preference_pair` are skipped.
 `margin` (float, default 0) is honoured. A Hugging Face dataset with
-prompt/chosen/rejected columns works too (--hf-dataset), using its named splits.
+prompt/truth/chosen/rejected columns works too (--hf-dataset), using its named splits.
 
-For a hybrid intent, `prompt` is the question key the miner was asked and the
-answers are whole miner response bodies, because that is what the node scores.
+Hybrid intents are not covered by this version: their reference is a value line the node builds
+from truth sources (`<question>=<value> (<date>)`) and their answers are whole miner response
+bodies. Train judgment intents with this script.
 
 What the node fixes, and so this script fixes
 ---------------------------------------------
-- Backbone: MiniCheck only. The node ships one tokenizer (MiniCheck's), so a
-  model trained on another tokenizer cannot be scored.
-  The base model's tokenizer is checked against the node's conformance vectors.
-- Input text: "### Task:\\n<prompt>\\n\\n### Answer:\\n<answer>", the node's
-  RenderForJudgment. Training on any other template teaches a different task.
+- Backbone: the foundation's own weights. An adapter is a delta on the weights the validators run,
+  so training starts from the foundation's PyTorch checkpoint (foundation/training-base:
+  model.safetensors and config.json, checked against pinned SHA-256 hashes), not from the original
+  MiniCheck. The node ships one tokenizer (the foundation's tokenizer.json, also pinned), so a model
+  trained on another tokenizer cannot be scored. The tokenizer is checked against the node's
+  conformance vectors.
+- Input text: "### Task:\\n<prompt>\\n\\n### Reference:\\n<reference>\\n\\n### Answer:\\n<answer>",
+  the node's RenderForJudgmentWithRef: the question cut to 400 characters and the reference to
+  700. With no reference the node falls back to "### Task / ### Answer" (RenderForJudgment).
+  Training on any other template teaches a different task.
 - Length: train at the length the node scores. The node tokenises with a 512-token
   cap (runtime.MaxFloatMaxTokens) and then truncates to the adapter's max_tokens,
   512 unless the package says less, always keeping the closing [SEP] -- the same
@@ -39,6 +49,9 @@ Two gates
   negatives, "pick the longer answer", train/eval leakage, a bag-of-words tell, or
   rejected == chosen). An adapter trained on such data passes its own evaluation
   and then ranks real answers at chance. --check-data runs only this gate.
+  It also WARNS (never fails) when a word-overlap rule that simply picks the answer closest
+  to the reference already solves the data: the model may then learn to copy the reference
+  instead of judging.
 - Evaluation gate, after training: pairwise accuracy on held-out pairs must reach
   --gate-min-acc AND beat the "prefer the longer answer" baseline by a margin.
   The exit code is 0 on PASS, 1 on FAIL, 2 on an error.
@@ -75,8 +88,19 @@ logging.basicConfig(
 )
 log = logging.getLogger("train_adapter")
 
-DEFAULT_BASE = "lytang/MiniCheck-DeBERTa-v3-Large"
-BASE_REVISION = "2f2d01a54fa022a7ffadb76260e1ea8bc88c82bb"
+# The model the foundation is derived from, kept for the run record only.
+UPSTREAM_MODEL = "lytang/MiniCheck-DeBERTa-v3-Large"
+UPSTREAM_REVISION = "2f2d01a54fa022a7ffadb76260e1ea8bc88c82bb"
+# Adapters are LoRA deltas on the foundation's weights, which are a fine-tune of the model above. The
+# PyTorch form of those weights (the model foundation.onnx was exported from) ships as the release's
+# training-base files; scripts/download-foundation.sh --training-base fetches and verifies them.
+FOUNDATION_IDENTITY = "ec915083f2861de46875bfafee1a9c93070d81d71a91cb22689a4adb4705b726"  # sha256 of foundation.json
+TRAINING_BASE_DIR = "foundation/training-base"
+TRAINING_BASE_SHA256 = {
+    "model.safetensors": "49bca68b9a2988f5ded2fe43407460d1c0e97b42b902ead7d2b699841b84b891",
+    "config.json": "5116f3a0490b00a695ef87f14eb7c33a38ae8970115e5fcdab226c29ebf0512d",
+}
+FOUNDATION_TOKENIZER_SHA256 = "8bfb874b90f3b3ea9481289bf351eef77462f0935f526ea107f53789708cc5d4"
 NODE_MAX_LEN = 512  # the node's runtime.MaxFloatMaxTokens (= DefaultFloatMaxTokens)
 
 # The node's tokenizer conformance vectors (Telegraph pkg/wasm/tokenizer/testdata).
@@ -145,14 +169,15 @@ class Hyperparams:
 # ---------------------------------------------------------------------------
 # data
 # ---------------------------------------------------------------------------
-def _pair(prompt, chosen, rejected, margin=0.0) -> dict:
+def _pair(prompt, chosen, rejected, margin=0.0, reference="") -> dict:
     return {"prompt": str(prompt), "chosen": str(chosen), "rejected": str(rejected),
-            "margin": float(margin or 0.0)}
+            "reference": str(reference or ""), "margin": float(margin or 0.0)}
 
 
-def read_pairs_jsonl(path) -> list[dict]:
+def read_pairs_jsonl(path, *, allow_no_reference=False) -> list[dict]:
     """Preference pairs from a JSONL file. Rows of another label kind, rows missing a
-    field and malformed lines are skipped and counted rather than fatal."""
+    field (the reference `truth` included, unless allow_no_reference) and malformed lines
+    are skipped and counted rather than fatal."""
     pairs, skipped = [], Counter()
     text = Path(path).read_text(encoding="utf-8")
     for n, line in enumerate(text.splitlines(), 1):
@@ -172,9 +197,16 @@ def read_pairs_jsonl(path) -> list[dict]:
         if not all(str(row.get(k) or "").strip() for k in ("prompt", "chosen", "rejected")):
             skipped["missing prompt/chosen/rejected"] += 1
             continue
-        pairs.append(_pair(row["prompt"], row["chosen"], row["rejected"], row.get("margin")))
+        reference = next((str(row[k]) for k in _REFERENCE_KEYS if str(row.get(k) or "").strip()), "")
+        if not reference and not allow_no_reference:
+            skipped["missing truth (the reference answer)"] += 1
+            continue
+        pairs.append(_pair(row["prompt"], row["chosen"], row["rejected"], row.get("margin"), reference))
     for why, c in skipped.items():
         log.warning("%s: skipped %d rows (%s)", path, c, why)
+    if skipped.get("missing truth (the reference answer)"):
+        log.warning("every row now needs a reference answer, `truth` (the node shows it to the judge); "
+                    "add it to each row, or pass --allow-no-reference to train on the older two-part input")
     log.info("%s: %d pairs", path, len(pairs))
     return pairs
 
@@ -182,6 +214,7 @@ def read_pairs_jsonl(path) -> list[dict]:
 _PROMPT_KEYS = ("prompt", "question", "instruction", "input", "query", "context")
 _CHOSEN_KEYS = ("chosen", "preferred", "better", "positive", "chosen_response")
 _REJECTED_KEYS = ("rejected", "dispreferred", "worse", "negative", "rejected_response")
+_REFERENCE_KEYS = ("truth", "reference", "reference_answer")
 
 
 def _column(cols, candidates, explicit=None):
@@ -193,7 +226,8 @@ def _column(cols, candidates, explicit=None):
 
 
 def load_hf_splits(repo_id, *, token=None, config=None, prompt_col=None,
-                   chosen_col=None, rejected_col=None) -> dict[str, list[dict]]:
+                   chosen_col=None, rejected_col=None, reference_col=None,
+                   allow_no_reference=False) -> dict[str, list[dict]]:
     """Every split of a Hugging Face preference dataset, as {split: [pair, ...]}."""
     try:
         from datasets import load_dataset
@@ -211,9 +245,20 @@ def load_hf_splits(repo_id, *, token=None, config=None, prompt_col=None,
         if not (p and c and r):
             raise TrainError(f"split '{split}' has no prompt/chosen/rejected columns "
                              f"(found {sorted(cols)}); name them with --prompt-col etc.")
-        out[split] = [_pair(row[p], row[c], row[r], row.get("margin")) for row in ds]
-        log.info("split '%s': %d pairs (prompt=%s chosen=%s rejected=%s)",
-                 split, len(out[split]), p, c, r)
+        t = _column(cols, _REFERENCE_KEYS, reference_col)
+        if not t and not allow_no_reference:
+            raise TrainError(f"split '{split}' has no reference column (truth / reference); name it "
+                             f"with --reference-col, or pass --allow-no-reference "
+                             f"(found {sorted(cols)})")
+        rows = [_pair(row[p], row[c], row[r], row.get("margin"), row[t] if t else "") for row in ds]
+        if not allow_no_reference:
+            before = len(rows)
+            rows = [x for x in rows if x["reference"].strip()]
+            if len(rows) < before:
+                log.warning("split '%s': skipped %d rows with an empty reference", split, before - len(rows))
+        out[split] = rows
+        log.info("split '%s': %d pairs (prompt=%s reference=%s chosen=%s rejected=%s)",
+                 split, len(out[split]), p, t, c, r)
     return out
 
 
@@ -225,10 +270,31 @@ def split_pairs(pairs, eval_frac, seed):
     return [pairs[i] for i in idx if i not in ev], [pairs[i] for i in idx if i in ev]
 
 
+PROMPT_CUT = 400      # characters of the question the node shows next to a reference
+REFERENCE_CUT = 700   # characters of the reference the node shows
+
+# What Go's unicode.IsSpace counts as a space: the node trims the reference with strings.TrimSpace,
+# so a reference made only of these characters is "blank" and the node falls back to two parts.
+_GO_SPACE = frozenset("\t\n\v\f\r \u0085\u00a0\u1680\u2028\u2029\u202f\u205f\u3000"
+                      + "".join(chr(c) for c in range(0x2000, 0x200B)))
+
+
 def render(prompt: str, answer: str) -> str:
     """The node's RenderForJudgment (Telegraph pkg/wasm/tokenizer/render.go), character for
-    character. MiniCheck has no chat template, so this is the only template."""
+    character: the input when a question has no reference."""
     return f"### Task:\n{prompt}\n\n### Answer:\n{answer}"
+
+
+def render_with_ref(prompt: str, reference: str, answer: str) -> str:
+    """The node's RenderForJudgmentWithRef, character for character. MiniCheck has no chat
+    template. The question is cut to PROMPT_CUT and the reference to REFERENCE_CUT characters
+    (counted as characters, as the node counts runes); the answer is never cut. A blank
+    reference gives the two-part input."""
+    reference = reference or ""
+    if all(ch in _GO_SPACE for ch in reference):
+        return render(prompt, answer)
+    return (f"### Task:\n{prompt[:PROMPT_CUT]}\n\n### Reference:\n{reference[:REFERENCE_CUT]}"
+            f"\n\n### Answer:\n{answer}")
 
 
 # ---------------------------------------------------------------------------
@@ -242,6 +308,11 @@ MAX_LENGTH_ACC = 0.65        # accuracy of "pick the longer (or shorter) answer"
 MAX_LEAK = 0.10              # eval negatives that appear verbatim in train
 MAX_IDENTICAL = 0.01         # rows where rejected == chosen (no signal at all)
 MAX_SURFACE_ACC = 0.65       # bag-of-words probe with the prompt hidden (0.50 = no tell)
+# Warnings only (they never fail the gate): agreement with the reference is part of the task, so
+# data where the better answer matches the reference is normal. It is only a tell when it is all
+# the data teaches.
+WARN_REFERENCE_OVERLAP_ACC = 0.90   # "pick the answer closest to the reference" scores above this
+WARN_REFERENCE_EQUALS_CHOSEN = 0.50  # share of rows whose better answer IS the reference
 
 _TOKEN = re.compile(r"[a-z0-9']+")
 
@@ -351,10 +422,45 @@ def gate_dataset(rows: list[dict], hp: Hyperparams) -> dict:
                         f"(> {MAX_SURFACE_ACC:.0%}) without seeing the prompt: the negatives "
                         f"share a surface style the model will learn instead of the task")
 
+    # 5. the reference (warnings only): the node shows it next to every answer
+    warnings = []
+    with_ref = [r for r in rows if str(r.get("reference", "")).strip()]
+    ref_share = len(with_ref) / n
+    overlap_acc, same_share = float("nan"), 0.0
+    if with_ref:
+        wins = ties = 0
+        for r in with_ref:
+            ref = set(_tokens(r["reference"]))
+
+            def overlap(text, ref=ref):
+                words = set(_tokens(text))
+                return len(words & ref) / len(words | ref) if (words | ref) else 0.0
+            a, b = overlap(r["chosen"]), overlap(r["rejected"])
+            wins += a > b
+            ties += a == b
+        overlap_acc = (wins + 0.5 * ties) / len(with_ref)
+        same_share = sum(1 for r in with_ref
+                         if r["reference"].strip().lower() == r["chosen"].strip().lower()) / len(with_ref)
+    if ref_share < 1.0:
+        warnings.append(f"{n - len(with_ref)}/{n} pairs have no reference: they are trained on the two-part "
+                        f"input the node uses only for a question with no reference")
+    if not math.isnan(overlap_acc) and overlap_acc > WARN_REFERENCE_OVERLAP_ACC:
+        warnings.append(f"a word-overlap rule that picks the answer closest to the reference is right on "
+                        f"{overlap_acc:.1%} of pairs (> {WARN_REFERENCE_OVERLAP_ACC:.0%}): the model may learn to "
+                        f"copy the reference instead of judging. Add pairs whose better answer is worded "
+                        f"differently, or whose worse answer repeats the reference's words")
+    if same_share > WARN_REFERENCE_EQUALS_CHOSEN:
+        warnings.append(f"{same_share:.1%} of better answers are identical to the reference: the model "
+                        f"never sees a good answer that differs from it")
+
     return {
         "ok": not failures,
         "n": n,
+        "warnings": warnings,
         "metrics": {
+            "reference_share": round(ref_share, 4),
+            "reference_overlap_acc": None if math.isnan(overlap_acc) else round(overlap_acc, 4),
+            "reference_equals_chosen": round(same_share, 4),
             "unique_rejected_frac": round(uniq, 4),
             "top_rejected_share": round(top_n / n, 4),
             "length_shortcut_acc": round(len_shortcut, 4),
@@ -381,7 +487,14 @@ def format_gate(rep: dict) -> str:
             f"  mean length         chosen {m['mean_len_chosen']:.0f} / rejected "
             f"{m['mean_len_rejected']:.0f} characters",
         ]
+        ov = m.get("reference_overlap_acc")
+        lines += [
+            f"  with a reference    {m.get('reference_share', 0):.1%} of pairs",
+            f"  reference overlap   {'n/a' if ov is None else f'{ov:.1%}'}  (50% = the reference tells nothing)",
+            f"  better == reference {m.get('reference_equals_chosen', 0):.1%} of pairs",
+        ]
     lines += [f"  x {f}" for f in rep["failures"]]
+    lines += [f"  ! {w}" for w in rep.get("warnings", [])]
     return "\n".join(lines)
 
 
@@ -389,7 +502,7 @@ def format_gate(rep: dict) -> str:
 # tokenizer check
 # ---------------------------------------------------------------------------
 def check_tokenizer(tok) -> None:
-    """Refuse a base model whose tokenizer does not produce the node's token ids. The
+    """Refuse a tokenizer that does not produce the node's token ids. The
     node tokenises with its own copy, so a mismatch trains on ids it never sends."""
     if not TOKENIZER_VECTORS.exists():
         raise TrainError(f"required tokenizer vectors missing: {TOKENIZER_VECTORS}")
@@ -400,7 +513,7 @@ def check_tokenizer(tok) -> None:
             raise TrainError(
                 f"the base model's tokenizer disagrees with the node's on {v['text'][:60]!r} "
                 f"(got {list(got)[:12]}, node {v['ids'][:12]}): the node can only score "
-                f"adapters trained on {DEFAULT_BASE}'s tokenizer")
+                f"adapters trained on the foundation's tokenizer")
     log.info("tokenizer matches the node (%d vectors)", len(vectors))
 
 
@@ -417,8 +530,8 @@ class PairCollator:
 
     def __call__(self, batch):
         import torch
-        c = self._enc([render(p["prompt"], p["chosen"]) for p in batch])
-        r = self._enc([render(p["prompt"], p["rejected"]) for p in batch])
+        c = self._enc([render_with_ref(p["prompt"], p.get("reference", ""), p["chosen"]) for p in batch])
+        r = self._enc([render_with_ref(p["prompt"], p.get("reference", ""), p["rejected"]) for p in batch])
         return {
             "chosen_input_ids": c["input_ids"], "chosen_attention_mask": c["attention_mask"],
             "rejected_input_ids": r["input_ids"], "rejected_attention_mask": r["attention_mask"],
@@ -426,26 +539,74 @@ class PairCollator:
         }
 
 
+def _sha256_file(path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 22), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+_VERIFIED: dict[str, dict] = {}
+
+
+def verify_training_base(base_dir) -> dict:
+    """Refuse anything but the foundation's own PyTorch weights. Returns the verified hashes
+    (the run record keeps them). Hashing the 1.7 GB file takes a few seconds, once per run."""
+    base_dir = Path(base_dir)
+    key = str(base_dir.resolve())
+    if key in _VERIFIED:
+        return _VERIFIED[key]
+    hashes = {}
+    for name, want in TRAINING_BASE_SHA256.items():
+        f = base_dir / name
+        if not f.is_file():
+            raise TrainError(f"{f} is missing: the training base is the foundation's own PyTorch weights. "
+                             f"Fetch it with: bash scripts/download-foundation.sh foundation --training-base")
+        got = _sha256_file(f)
+        if got != want:
+            raise TrainError(f"{f} is not the foundation's training base (sha256 {got[:16]}…, expected "
+                             f"{want[:16]}…). An adapter is a delta on the foundation's weights, so it can "
+                             f"only be trained from this exact checkpoint, not from the original MiniCheck")
+        hashes[name] = got
+    _VERIFIED[key] = hashes
+    return hashes
+
+
+def load_foundation_tokenizer(base_dir):
+    """The foundation's tokenizer.json (next to the training-base folder, or inside it), pinned by hash."""
+    base_dir = Path(base_dir)
+    for cand in (base_dir / "tokenizer.json", base_dir.parent / "tokenizer.json"):
+        if cand.is_file():
+            got = _sha256_file(cand)
+            if got != FOUNDATION_TOKENIZER_SHA256:
+                raise TrainError(f"{cand} is not the foundation's tokenizer (sha256 {got[:16]}…)")
+            from transformers import PreTrainedTokenizerFast
+            return PreTrainedTokenizerFast(tokenizer_file=str(cand), unk_token="[UNK]", sep_token="[SEP]",
+                                           pad_token="[PAD]", cls_token="[CLS]", mask_token="[MASK]")
+    raise TrainError(f"no tokenizer.json next to {base_dir}: run scripts/download-foundation.sh first")
+
+
 def build_model(base_model: str, hp: Hyperparams):
-    """MiniCheck with a two-class sequence-classification head and LoRA on the
-    attention and MLP projections. The head is trained in full (modules_to_save)
-    and exported with the deltas (export_adapter)."""
+    """The foundation's own weights with a two-class sequence-classification head and LoRA on
+    the attention projections. The head is trained in full (modules_to_save) and exported with
+    the deltas (export_adapter)."""
     import torch
     from peft import LoraConfig, TaskType, get_peft_model
-    from transformers import AutoConfig, AutoModelForSequenceClassification, AutoTokenizer
+    from transformers import AutoConfig, AutoModelForSequenceClassification
 
-    if base_model != DEFAULT_BASE:
-        raise TrainError(f"use the pinned base model {DEFAULT_BASE}")
-    cfg = AutoConfig.from_pretrained(base_model, revision=BASE_REVISION)
+    verify_training_base(base_model)
+    cfg = AutoConfig.from_pretrained(base_model)
     if (getattr(cfg, "model_type", "") or "").lower() != "deberta-v2":
-        raise TrainError(f"{base_model} is a '{cfg.model_type}' model: the node runs MiniCheck "
-                         f"only (use {DEFAULT_BASE})")
-    tok = AutoTokenizer.from_pretrained(base_model, revision=BASE_REVISION)
+        raise TrainError(f"{base_model} is a '{cfg.model_type}' model: the node runs the MiniCheck "
+                         f"foundation only")
+    tok = load_foundation_tokenizer(base_model)
     check_tokenizer(tok)
     dtype = (torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported()
              else torch.float32)
     model = AutoModelForSequenceClassification.from_pretrained(
-        base_model, revision=BASE_REVISION, num_labels=2, torch_dtype=torch.float32, attn_implementation="eager")
+        base_model, num_labels=2, torch_dtype=torch.float32, attn_implementation="eager")
     if tok.pad_token_id is None:
         raise TrainError(f"{base_model}'s tokenizer has no pad token")
     model.config.pad_token_id = tok.pad_token_id
@@ -556,23 +717,33 @@ def save_reward_head(model, adapter_dir: Path) -> None:
 
 
 def foundation_record(base_model: str) -> dict:
-    """What an adapter was trained against: the base model, the sha256 of its weights file
-    and of its tokenizer.json (the node's pinned tokenizer digest), for the run record and
-    the delta package."""
-    import hashlib
-    out = {"base_model": base_model, "base_revision": BASE_REVISION}
-    try:
-        from huggingface_hub import hf_hub_download
-        for key, fname in (("base_model_sha256", "model.safetensors"), ("tokenizer_sha256", "tokenizer.json")):
-            p = Path(base_model) / fname if Path(base_model).is_dir() else Path(hf_hub_download(base_model, fname, revision=BASE_REVISION))
-            h = hashlib.sha256()
-            with open(p, "rb") as f:
-                for chunk in iter(lambda: f.read(1 << 20), b""):
-                    h.update(chunk)
-            out[key] = h.hexdigest()
-    except Exception as e:  # noqa: BLE001 - informational; the package check is the gate
-        log.warning("could not hash the base model files: %s", e)
-    return out
+    """What an adapter was trained against: the foundation's training base, the sha256 of its
+    weights and of the tokenizer, for the run record and the delta package."""
+    hashes = verify_training_base(base_model)
+    return {"base_model": str(base_model), "foundation_identity": FOUNDATION_IDENTITY,
+            "upstream_model": UPSTREAM_MODEL, "upstream_revision": UPSTREAM_REVISION,
+            "base_model_sha256": hashes["model.safetensors"], "base_config_sha256": hashes["config.json"],
+            "tokenizer_sha256": FOUNDATION_TOKENIZER_SHA256}
+
+
+TRUNCATION_WARN = 0.05   # warn when more than this share of rendered inputs is longer than max_length
+
+
+def report_truncation(tok, pairs, max_length: int) -> float:
+    """The node cuts a rendered input at max_length tokens, so the END of the answer goes first.
+    The reference now takes part of that budget. Say how many training inputs are cut."""
+    texts = [render_with_ref(p["prompt"], p.get("reference", ""), p[side])
+             for p in pairs for side in ("chosen", "rejected")]
+    if not texts:
+        return 0.0
+    lengths = [len(ids) for ids in tok(texts, truncation=False, add_special_tokens=True)["input_ids"]]
+    cut = sum(1 for n in lengths if n > max_length)
+    share = cut / len(lengths)
+    (log.warning if share > TRUNCATION_WARN else log.info)(
+        "%d of %d rendered inputs (%.1f%%) are longer than %d tokens: their answers are cut at the end, "
+        "as the node cuts them%s", cut, len(lengths), 100 * share, max_length,
+        "; shorten the references or the answers" if share > TRUNCATION_WARN else "")
+    return share
 
 
 def train(base_model, train_pairs, val_pairs, adapter_dir: Path, hp: Hyperparams):
@@ -586,6 +757,7 @@ def train(base_model, train_pairs, val_pairs, adapter_dir: Path, hp: Hyperparams
     torch.cuda.manual_seed_all(hp.seed)
 
     model, tok = build_model(base_model, hp)
+    report_truncation(tok, train_pairs, hp.max_length)
     device, dtype = pick_device()
     model.to(device)
     train_negatives = {p["rejected"].strip() for p in train_pairs}
@@ -694,14 +866,20 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--prompt-col", default=None)
     p.add_argument("--chosen-col", default=None)
     p.add_argument("--rejected-col", default=None)
+    p.add_argument("--reference-col", default=None,
+                   help="--hf-dataset column with the reference answer (default: truth / reference)")
     p.add_argument("--hf-token", default=None, help="for private datasets (else env HF_TOKEN)")
-    p.add_argument("--base-model", default=DEFAULT_BASE,
-                   help="must be MiniCheck with the node's tokenizer")
+    p.add_argument("--base-model", "--base-checkpoint", dest="base_model", default=TRAINING_BASE_DIR,
+                   help="the foundation's PyTorch weights (model.safetensors + config.json, checked "
+                        f"against pinned hashes); default {TRAINING_BASE_DIR}")
     p.add_argument("--out", default=None, help="output directory (default runs/<INTENT>)")
     p.add_argument("--config", default=None,
                    help="YAML/JSON hyperparameters; flags below override it")
     p.add_argument("--check-data", action="store_true",
                    help="run the dataset gate only, then exit (no model is loaded)")
+    p.add_argument("--allow-no-reference", action="store_true",
+                   help="also train rows with no reference (`truth`), on the older two-part input; the "
+                        "node uses that input only for a question that has no reference")
     p.add_argument("--skip-dataset-gate", action="store_true",
                    help="train even if the dataset gate fails (the result will usually rank at chance)")
 
@@ -745,14 +923,16 @@ def load_data(args, hp):
     validation set the caller holds one out of train AFTER the dataset gate, so the
     gate's leakage check measures the split training really uses."""
     if args.data:
-        train_pairs = read_pairs_jsonl(args.data)
-        val = read_pairs_jsonl(args.val_data) if args.val_data else None
-        test = read_pairs_jsonl(args.test_data) if args.test_data else None
+        keep = args.allow_no_reference
+        train_pairs = read_pairs_jsonl(args.data, allow_no_reference=keep)
+        val = read_pairs_jsonl(args.val_data, allow_no_reference=keep) if args.val_data else None
+        test = read_pairs_jsonl(args.test_data, allow_no_reference=keep) if args.test_data else None
         return train_pairs, val, test
     token = args.hf_token or os.environ.get("HF_TOKEN")
     splits = load_hf_splits(args.hf_dataset, token=token, config=args.hf_config,
                             prompt_col=args.prompt_col, chosen_col=args.chosen_col,
-                            rejected_col=args.rejected_col)
+                            rejected_col=args.rejected_col, reference_col=args.reference_col,
+                            allow_no_reference=args.allow_no_reference)
     if args.train_split not in splits:
         raise TrainError(f"split '{args.train_split}' not found; available: {sorted(splits)}")
     train_pairs = splits[args.train_split]
@@ -767,7 +947,8 @@ def main(argv=None) -> int:
         hp = resolve_hyperparams(args)
         train_pairs, val_pairs, test_pairs = load_data(args, hp)
         if not train_pairs:
-            raise TrainError("no training pairs")
+            raise TrainError("no training pairs (every row needs prompt, truth, chosen and rejected; rows "
+                             "without a `truth` are skipped unless --allow-no-reference is given)")
 
         rep = gate_dataset(train_pairs, hp)
         print(format_gate(rep))

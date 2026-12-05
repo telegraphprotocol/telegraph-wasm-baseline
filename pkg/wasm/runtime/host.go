@@ -27,10 +27,9 @@ const (
 
 	// DefaultFloatMaxTokens is the token cap when the adapter sets no
 	// max_tokens; MaxFloatMaxTokens is the most it may ask for. The node's
-	// tokenizer is loaded with MaxLen = MaxFloatMaxTokens. Existing artifacts
-	// retain their own lower caps; 2k requires matching pinned artifacts.
+	// tokenizer is loaded with MaxLen = MaxFloatMaxTokens.
 	DefaultFloatMaxTokens = 512
-	MaxFloatMaxTokens     = 8192
+	MaxFloatMaxTokens     = 512
 
 	// FloatMemoryLimitPages bounds a guest's linear memory: 3 GiB (49152
 	// pages). Measured on the real foundation: ~1.7 GB with adapters loaded

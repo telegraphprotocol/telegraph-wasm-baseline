@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/telegraphprotocol/telegraph-wasm-baseline/pkg/redact"
 	"github.com/telegraphprotocol/telegraph-wasm-baseline/pkg/wasm/runtime"
 )
 
@@ -88,6 +89,9 @@ func noRedirect(*http.Request, []*http.Request) error {
 type RemoteExecutor struct {
 	URL    string
 	Client *http.Client
+	// Header, when set, is copied onto every request (for example the GPU
+	// scorer's Authorization bearer). The Content-Type is still set by roundTrip.
+	Header http.Header
 }
 
 // allowPrivateAddresses reports whether the SSRF guard should be skipped,
@@ -185,11 +189,16 @@ func (r *RemoteExecutor) roundTrip(ctx context.Context, body any) (int, []byte, 
 	if err != nil {
 		return 0, nil, fmt.Errorf("remote executor: build request: %w", err)
 	}
+	for k, vs := range r.Header {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := r.client().Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("remote executor: request failed: %w", err)
+		return 0, nil, fmt.Errorf("remote executor: request failed: %w", redact.Err(err))
 	}
 	defer resp.Body.Close()
 
