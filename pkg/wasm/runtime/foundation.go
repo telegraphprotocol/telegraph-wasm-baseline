@@ -19,7 +19,6 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/telegraphprotocol/telegraph-wasm-baseline/pkg/perftrace"
-	"github.com/telegraphprotocol/telegraph-wasm-baseline/pkg/wasm/wasmbin"
 )
 
 // The shared Foundation Model: ONE frozen F32 graph (MiniCheck-DeBERTa-v3-Large, LoRA
@@ -240,8 +239,8 @@ func FoundationConfigFromEnv(tokenizerHash string) (FoundationConfig, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv(FoundationMemoryEnv)); v != "" {
 		n, err := strconv.Atoi(v)
-		if err != nil || n < 64 || n > 65536 {
-			return c, fmt.Errorf("%s=%q: want MiB in 64..65536", FoundationMemoryEnv, v)
+		if err != nil || n < 64 || n > 4096 {
+			return c, fmt.Errorf("%s=%q: want MiB in 64..4096", FoundationMemoryEnv, v)
 		}
 		c.MemoryMiB = n
 	}
@@ -312,7 +311,8 @@ type Foundation struct {
 	nextHandle uint32
 	tick       uint64
 	resBytes   uint64
-	ctlMu      sync.Mutex // one control request at a time
+	ctlMu      sync.Mutex    // one control request at a time
+	freed      chan struct{} // closed (and replaced) when room may have opened: a score ended, an adapter was dropped, the environment changed
 
 	envsBuilt      atomic.Int64
 	cacheLoads     atomic.Int64
@@ -358,10 +358,16 @@ func readManifest(cfg FoundationConfig) (FoundationManifest, []byte, *os.File, o
 	if got := sha256Hex(raw); got != cfg.ModelHash {
 		return m, nil, nil, nil, fmt.Errorf("%w: manifest %s has sha256 %s, %s=%s", ErrFoundationMismatch, cfg.ModelPath, got, FoundationModelHashEnv, cfg.ModelHash)
 	}
+	var mf foundationManifestFile
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&m); err != nil {
+	if err := dec.Decode(&mf); err != nil {
 		return m, nil, nil, nil, fmt.Errorf("wasm/runtime: foundation manifest: %w", err)
+	}
+	m = mf.FoundationManifest
+	// The optional head entry is checked here, before anything loads: a wrong hash refuses to start.
+	if _, err := readFoundationHead(filepath.Dir(cfg.ModelPath), mf); err != nil && !errors.Is(err, ErrNoBaseline) {
+		return m, nil, nil, nil, err
 	}
 	if m.Format != FoundationManifestFormat {
 		return m, nil, nil, nil, fmt.Errorf("wasm/runtime: foundation manifest format %q, this node reads %q", m.Format, FoundationManifestFormat)
@@ -499,8 +505,8 @@ func LoadFoundation(ctx context.Context, cfg FoundationConfig) (*Foundation, err
 	if cfg.MemoryMiB <= 0 {
 		cfg.MemoryMiB = DefaultFoundationMemoryMiB
 	}
-	if cfg.MemoryMiB > 65536 {
-		cfg.MemoryMiB = 65536
+	if cfg.MemoryMiB > 4096 {
+		cfg.MemoryMiB = 4096
 	}
 	engine, err := os.ReadFile(cfg.EnginePath)
 	if err != nil {
@@ -602,6 +608,7 @@ func (f *Foundation) liveEnv() (*foundationEnv, error) {
 	f.env = nil
 	f.adapters = map[*LoRARuntime]*residentAdapter{}
 	f.resBytes = 0
+	f.signalFreedLocked()
 	if old != nil {
 		go old.close()
 	}
@@ -651,21 +658,7 @@ func CheckFoundationEngine(b []byte) error {
 	if err != nil {
 		return err
 	}
-	rawImps, err := wasmbin.Imports(b)
-	if err != nil {
-		return err
-	}
-	mem64 := false
-	for _, im := range rawImps {
-		if im.Module == "env" && im.Name == "memory" {
-			mem64 = im.Memory64
-		}
-	}
-	req := []string{fnStart, "wasi_thread_start"}
-	if mem64 {
-		req = []string{fnStart, "tg_lane", "__stack_pointer"}
-	}
-	for _, name := range req {
+	for _, name := range []string{fnStart, "wasi_thread_start"} {
 		if _, ok := exps[name]; !ok {
 			return fmt.Errorf("missing export %q (ABI %d)", name, FoundationABIVersion)
 		}
@@ -746,25 +739,49 @@ func (f *Foundation) Expect(class string) LoRAExpect {
 // acquireAdapter makes rt resident in env and pins it for one score. Before a load, the
 // least recently scored unpinned adapters are unloaded until the new one fits the bounds.
 func (f *Foundation) acquireAdapter(ctx context.Context, env *foundationEnv, rt *LoRARuntime) (uint32, error) {
-	f.mu.Lock()
-	if f.env != env {
-		f.mu.Unlock()
-		return 0, errEnvRetired
-	}
-	f.tick++
-	if r, ok := f.adapters[rt]; ok {
-		r.pins++
-		r.lastUse = f.tick
-		ld := r.loading
-		f.mu.Unlock()
-		<-ld
-		if r.err != nil {
-			f.releaseAdapter(env, rt)
-			return 0, r.err
+	var waitCtx context.Context
+	var need uint64
+	for {
+		f.mu.Lock()
+		if f.env != env {
+			f.mu.Unlock()
+			return 0, errEnvRetired
 		}
-		return r.handle, nil
+		f.tick++
+		if r, ok := f.adapters[rt]; ok {
+			r.pins++
+			r.lastUse = f.tick
+			ld := r.loading
+			f.mu.Unlock()
+			<-ld
+			if r.err != nil {
+				f.releaseAdapter(env, rt)
+				return 0, r.err
+			}
+			return r.handle, nil
+		}
+		need = rt.GuestBytes()
+		if f.roomLocked(need) {
+			break // f.mu stays held
+		}
+		// Every resident adapter that could make room is mid-score: wait for one to end
+		// (bounded by the per-call timeout) instead of loading over the bound.
+		freed := f.freedLocked()
+		inUse := len(f.adapters)
+		f.mu.Unlock()
+		if waitCtx == nil {
+			var cancel context.CancelFunc
+			waitCtx, cancel = context.WithTimeout(ctx, FloatScoreTimeout())
+			defer cancel()
+			log.Info().Str("for_adapter", short(rt.hash)).Int("in_use", inUse).Int("max_entries", f.cfg.DeltaCacheMax).Int64("max_bytes", f.cfg.DeltaCacheBytes).
+				Msg("[foundation] no room for the adapter while every resident one is mid-score: waiting for one to finish")
+		}
+		select {
+		case <-freed:
+		case <-waitCtx.Done():
+			return 0, fmt.Errorf("%w: no room for adapter %s, %d resident adapters still scoring: %w", ErrAdapterBudgetUnavailable, short(rt.hash), inUse, waitCtx.Err())
+		}
 	}
-	need := rt.GuestBytes()
 	var victims []*residentAdapter
 	for len(f.adapters)+1 > f.cfg.DeltaCacheMax || f.resBytes+need > uint64(f.cfg.DeltaCacheBytes) {
 		v, vrt := f.lruVictim()
@@ -817,6 +834,7 @@ func (f *Foundation) acquireAdapter(ctx context.Context, env *foundationEnv, rt 
 		if f.adapters[rt] == r {
 			delete(f.adapters, rt)
 			f.resBytes -= r.bytes
+			f.signalFreedLocked()
 		}
 		f.mu.Unlock()
 		return 0, r.err
@@ -842,8 +860,43 @@ func (f *Foundation) releaseAdapter(env *foundationEnv, rt *LoRARuntime) {
 	f.mu.Lock()
 	if r, ok := f.adapters[rt]; ok && f.env == env && r.pins > 0 {
 		r.pins--
+		f.signalFreedLocked()
 	}
 	f.mu.Unlock()
+}
+
+// ErrAdapterBudgetUnavailable means there was no room for an adapter within the wait: the
+// node was busy with other adapters, which is never the candidate's fault. scoring aliases it.
+var ErrAdapterBudgetUnavailable = errors.New("adapter RAM budget unavailable")
+
+// roomLocked reports whether an adapter of need bytes fits the cache bounds once every
+// adapter that is not mid-score is unloaded. With nothing in use it always does, so an
+// adapter larger than the whole bound still loads, alone.
+func (f *Foundation) roomLocked(need uint64) bool {
+	var n int
+	var b uint64
+	for _, r := range f.adapters {
+		if r.pins > 0 {
+			n++
+			b += r.bytes
+		}
+	}
+	return n == 0 || (n+1 <= f.cfg.DeltaCacheMax && b+need <= uint64(f.cfg.DeltaCacheBytes))
+}
+
+// freedLocked is the channel a waiter blocks on; signalFreedLocked wakes every waiter.
+func (f *Foundation) freedLocked() chan struct{} {
+	if f.freed == nil {
+		f.freed = make(chan struct{})
+	}
+	return f.freed
+}
+
+func (f *Foundation) signalFreedLocked() {
+	if f.freed != nil {
+		close(f.freed)
+		f.freed = nil
+	}
 }
 
 // loraGuestReason maps the engine's "reason: detail" message to a reason.
@@ -909,6 +962,7 @@ func (f *Foundation) unload(rt *LoRARuntime) {
 	if ok && r.pins == 0 && env != nil {
 		delete(f.adapters, rt)
 		f.resBytes -= r.bytes
+		f.signalFreedLocked()
 	} else {
 		ok = false // in use: evicted by the bound later (its runtime is closed, never scored again)
 	}
@@ -933,6 +987,7 @@ func (f *Foundation) Close(ctx context.Context) error {
 	f.closed = true
 	env := f.env
 	f.env = nil
+	f.signalFreedLocked()
 	f.mu.Unlock()
 	if env != nil {
 		env.close()

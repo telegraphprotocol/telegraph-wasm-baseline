@@ -123,11 +123,9 @@ type envThread struct {
 }
 
 type envLane struct {
-	cancel   unsafe.Pointer // the lane's cancel word in guest memory
-	cur      *envJob
-	thread   *envThread
-	stackTop int64
-	tlsBase  int64
+	cancel unsafe.Pointer // the lane's cancel word in guest memory
+	cur    *envJob
+	thread *envThread
 }
 
 // foundationEnv is one live environment.
@@ -136,7 +134,6 @@ type foundationEnv struct {
 	mod    *wt.Module
 	mem    *wt.SharedMemory
 	linker *wt.Linker
-	mem64  bool
 	spec   envSpec
 	art    envArtifacts
 
@@ -174,7 +171,6 @@ type envRuntime struct {
 	eng            *wt.Engine
 	mod            *wt.Module
 	memMin, memMax uint64 // the engine's declared shared memory limits (pages)
-	mem64          bool
 	stop           chan struct{}
 }
 
@@ -184,29 +180,18 @@ func newEnvRuntime(wasm []byte) (*envRuntime, error) {
 		return nil, err
 	}
 	var memMin, memMax uint64
-	var mem64 bool
 	for _, im := range imps {
 		if im.Module == "env" && im.Name == "memory" {
 			if !im.Shared || !im.Limits.HasMax {
 				return nil, fmt.Errorf("env.memory must be a shared memory with a maximum")
 			}
-			memMin, memMax, mem64 = im.Limits.Min, im.Limits.Max, im.Memory64
+			memMin, memMax = uint64(im.Limits.Min), uint64(im.Limits.Max)
 		}
 	}
 	if memMax == 0 {
 		return nil, fmt.Errorf("the engine imports no env.memory")
 	}
-	var memReservation uint64
-	if mem64 {
-		memReservation = memMax * wt.PageSize
-		if memReservation < 16<<30 {
-			memReservation = 16 << 30
-		}
-		if memReservation > 64<<30 {
-			memReservation = 64 << 30
-		}
-	}
-	eng, err := wt.NewEngine(2<<20, memReservation)
+	eng, err := wt.NewEngine(2 << 20)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +200,7 @@ func newEnvRuntime(wasm []byte) (*envRuntime, error) {
 		eng.Close()
 		return nil, err
 	}
-	rt := &envRuntime{eng: eng, mod: mod, memMin: memMin, memMax: memMax, mem64: mem64, stop: make(chan struct{})}
+	rt := &envRuntime{eng: eng, mod: mod, memMin: memMin, memMax: memMax, stop: make(chan struct{})}
 	go rt.ticker()
 	return rt, nil
 }
@@ -269,11 +254,11 @@ func startFoundationEnv(rt *envRuntime, spec envSpec, art envArtifacts) (*founda
 	if spec.memMaxPages < rt.memMin {
 		return nil, "", fmt.Errorf("wasm/runtime: memory cap %d pages is below the engine's minimum %d", spec.memMaxPages, rt.memMin)
 	}
-	mem, err := wt.NewSharedMemory(eng, rt.memMin, spec.memMaxPages, rt.mem64)
+	mem, err := wt.NewSharedMemory(eng, rt.memMin, spec.memMaxPages)
 	if err != nil {
 		return nil, "", fmt.Errorf("wasm/runtime: shared memory (max %d pages): %w", spec.memMaxPages, err)
 	}
-	e := &foundationEnv{eng: eng, mod: mod, mem: mem, mem64: rt.mem64, spec: spec, art: art,
+	e := &foundationEnv{eng: eng, mod: mod, mem: mem, spec: spec, art: art,
 		jobs: make(chan *envJob, 2*spec.lanes), ctl: make(chan *envCtl), stop: make(chan struct{}),
 		threads: map[uintptr]*envThread{}, lanes: make([]*envLane, spec.lanes), ready: make(chan struct{}),
 		stderr: newCappedBuffer(foundationStdioCap), random: newFixedRandSource()}
@@ -322,36 +307,6 @@ func startFoundationEnv(rt *envRuntime, spec envSpec, art envArtifacts) (*founda
 		}
 		e.close()
 		return nil, "", fmt.Errorf("wasm/runtime: the engine refused the foundation: %w%s", err, e.tail())
-	}
-	if e.mem64 {
-		// Host-driven Memory64 lanes: each lane gets its own Store sharing env.memory,
-		// with its __stack_pointer and optional TLS initialized from tg.lane_mem.
-		for l := 0; l < spec.lanes; l++ {
-			e.mu.Lock()
-			ln := e.lanes[l]
-			e.mu.Unlock()
-			if ln == nil || ln.stackTop == 0 {
-				e.close()
-				return nil, "", fmt.Errorf("wasm/runtime: lane %d did not report stack/tls via tg.lane_mem", l)
-			}
-			t := e.newThread()
-			if err := t.store.Instantiate(e.linker, e.mod); err != nil {
-				e.close()
-				return nil, "", fmt.Errorf("wasm/runtime: instantiating lane %d: %w", l, err)
-			}
-			if err := t.store.SetGlobalI64("__stack_pointer", ln.stackTop); err != nil {
-				e.close()
-				return nil, "", fmt.Errorf("wasm/runtime: setting lane %d stack pointer: %w", l, err)
-			}
-			if err := t.store.CallI64("__wasm_init_tls", ln.tlsBase, true); err != nil {
-				e.close()
-				return nil, "", fmt.Errorf("wasm/runtime: initializing lane %d TLS: %w", l, err)
-			}
-			t.store.SetDeadline(envIdleTicks)
-			laneIdx := int32(l)
-			e.wg.Add(1)
-			go e.runThread(t, func() error { return t.store.Call("tg_lane", laneIdx) })
-		}
 	}
 	// Every lane must have registered before the first request.
 	deadline := time.Now().Add(spec.loadTimeout)
@@ -506,6 +461,9 @@ func (e *foundationEnv) tail() string {
 
 // guest returns n bytes of guest memory at p, or nil when the range is outside it.
 func (e *foundationEnv) guest(p, n int64) []byte {
+	if p < 0 {
+		p = int64(uint32(p)) // a wasm32 pointer above 2 GiB arrives sign-extended
+	}
 	if p < 0 || n < 0 || uint64(p)+uint64(n) > e.mem.Size() {
 		return nil
 	}
@@ -529,10 +487,6 @@ var errGuestRange = errors.New("guest pointer outside linear memory")
 
 func (e *foundationEnv) defineImports() error {
 	I, L := wt.I32, wt.I64
-	P := I
-	if e.mem64 {
-		P = L
-	}
 	defs := []struct {
 		mod, name string
 		params    []wt.Kind
@@ -541,29 +495,28 @@ func (e *foundationEnv) defineImports() error {
 	}{
 		{"tg", "config", []wt.Kind{I}, L, e.hConfig},
 		{"tg", "artifact_size", []wt.Kind{I}, L, e.hArtifactSize},
-		{"tg", "artifact_read", []wt.Kind{I, L, P, I}, I, e.hArtifactRead},
-		{"tg", "ready", []wt.Kind{I, P, I}, wt.None, e.hReady},
-		{"tg", "lane_mem", []wt.Kind{I, L, L}, wt.None, e.hLaneMem},
-		{"tg", "lane_start", []wt.Kind{I, P}, wt.None, e.hLaneStart},
-		{"tg", "next_job", []wt.Kind{I, P, I}, I, e.hNextJob},
-		{"tg", "job_done", []wt.Kind{I, I, I, P, I}, wt.None, e.hJobDone},
-		{"tg", "next_ctl", []wt.Kind{P, I}, I, e.hNextCtl},
-		{"tg", "ctl_done", []wt.Kind{I, L, P, I}, wt.None, e.hCtlDone},
+		{"tg", "artifact_read", []wt.Kind{I, L, I, I}, I, e.hArtifactRead},
+		{"tg", "ready", []wt.Kind{I, I, I}, wt.None, e.hReady},
+		{"tg", "lane_start", []wt.Kind{I, I}, wt.None, e.hLaneStart},
+		{"tg", "next_job", []wt.Kind{I, I, I}, I, e.hNextJob},
+		{"tg", "job_done", []wt.Kind{I, I, I, I, I}, wt.None, e.hJobDone},
+		{"tg", "next_ctl", []wt.Kind{I, I}, I, e.hNextCtl},
+		{"tg", "ctl_done", []wt.Kind{I, L, I, I}, wt.None, e.hCtlDone},
 		{"wasi", "thread-spawn", []wt.Kind{I}, I, e.hThreadSpawn},
-		{WASIModule, "random_get", []wt.Kind{P, P}, I, e.wRandom},
-		{WASIModule, "environ_get", []wt.Kind{P, P}, I, wasiZero},
-		{WASIModule, "environ_sizes_get", []wt.Kind{P, P}, I, e.wSizesZero},
-		{WASIModule, "args_get", []wt.Kind{P, P}, I, wasiZero},
-		{WASIModule, "args_sizes_get", []wt.Kind{P, P}, I, e.wSizesZero},
-		{WASIModule, "clock_time_get", []wt.Kind{I, L, P}, I, e.wClock},
-		{WASIModule, "fd_write", []wt.Kind{I, P, P, P}, I, e.wFdWrite},
+		{WASIModule, "random_get", []wt.Kind{I, I}, I, e.wRandom},
+		{WASIModule, "environ_get", []wt.Kind{I, I}, I, wasiZero},
+		{WASIModule, "environ_sizes_get", []wt.Kind{I, I}, I, e.wSizesZero},
+		{WASIModule, "args_get", []wt.Kind{I, I}, I, wasiZero},
+		{WASIModule, "args_sizes_get", []wt.Kind{I, I}, I, e.wSizesZero},
+		{WASIModule, "clock_time_get", []wt.Kind{I, L, I}, I, e.wClock},
+		{WASIModule, "fd_write", []wt.Kind{I, I, I, I}, I, e.wFdWrite},
 		{WASIModule, "fd_close", []wt.Kind{I}, I, wasiErrno(wasiEBADF)},
-		{WASIModule, "fd_fdstat_get", []wt.Kind{I, P}, I, wasiErrno(wasiEBADF)},
-		{WASIModule, "fd_filestat_get", []wt.Kind{I, P}, I, wasiErrno(wasiEBADF)},
-		{WASIModule, "fd_prestat_get", []wt.Kind{I, P}, I, wasiErrno(wasiEBADF)},
-		{WASIModule, "fd_prestat_dir_name", []wt.Kind{I, P, P}, I, wasiErrno(wasiEBADF)},
-		{WASIModule, "path_open", []wt.Kind{I, I, P, P, I, L, L, I, P}, I, wasiErrno(wasiENOTCAPABLE)},
-		{WASIModule, "path_readlink", []wt.Kind{I, P, P, P, P, P}, I, wasiErrno(wasiENOTCAPABLE)},
+		{WASIModule, "fd_fdstat_get", []wt.Kind{I, I}, I, wasiErrno(wasiEBADF)},
+		{WASIModule, "fd_filestat_get", []wt.Kind{I, I}, I, wasiErrno(wasiEBADF)},
+		{WASIModule, "fd_prestat_get", []wt.Kind{I, I}, I, wasiErrno(wasiEBADF)},
+		{WASIModule, "fd_prestat_dir_name", []wt.Kind{I, I, I}, I, wasiErrno(wasiEBADF)},
+		{WASIModule, "path_open", []wt.Kind{I, I, I, I, I, L, L, I, I}, I, wasiErrno(wasiENOTCAPABLE)},
+		{WASIModule, "path_readlink", []wt.Kind{I, I, I, I, I, I}, I, wasiErrno(wasiENOTCAPABLE)},
 		{WASIModule, "sched_yield", nil, I, wasiZero},
 		{WASIModule, "proc_exit", []wt.Kind{I}, wt.None, func(_ *wt.Caller, a []int64) (int64, error) {
 			return 0, fmt.Errorf("engine called proc_exit(%d)", a[0])
@@ -581,7 +534,7 @@ func (e *foundationEnv) defineImports() error {
 // module importing anything else is refused before it is instantiated).
 var foundationEngineImports = map[string]bool{
 	"tg.config": true, "tg.artifact_size": true, "tg.artifact_read": true, "tg.ready": true,
-	"tg.lane_mem": true, "tg.lane_start": true, "tg.next_job": true, "tg.job_done": true, "tg.next_ctl": true, "tg.ctl_done": true,
+	"tg.lane_start": true, "tg.next_job": true, "tg.job_done": true, "tg.next_ctl": true, "tg.ctl_done": true,
 	"wasi.thread-spawn": true, "env.memory": true,
 	WASIModule + ".random_get": true, WASIModule + ".environ_get": true, WASIModule + ".environ_sizes_get": true,
 	WASIModule + ".args_get": true, WASIModule + ".args_sizes_get": true, WASIModule + ".clock_time_get": true,
@@ -753,21 +706,6 @@ func (e *foundationEnv) hThreadSpawn(_ *wt.Caller, a []int64) (int64, error) {
 	return int64(tid), nil
 }
 
-func (e *foundationEnv) hLaneMem(_ *wt.Caller, a []int64) (int64, error) {
-	lane, sp, tb := a[0], a[1], a[2]
-	if lane < 0 || lane >= int64(e.spec.lanes) || sp <= 0 || sp%16 != 0 {
-		return 0, fmt.Errorf("lane_mem(%d, %d, %d) refused", lane, sp, tb)
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.lanes[lane] == nil {
-		e.lanes[lane] = &envLane{}
-	}
-	e.lanes[lane].stackTop = sp
-	e.lanes[lane].tlsBase = tb
-	return 0, nil
-}
-
 func (e *foundationEnv) hLaneStart(c *wt.Caller, a []int64) (int64, error) {
 	lane, p := a[0], a[1]
 	t := e.thread(c)
@@ -776,15 +714,11 @@ func (e *foundationEnv) hLaneStart(c *wt.Caller, a []int64) (int64, error) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if (e.lanes[lane] != nil && e.lanes[lane].cancel != nil) || t.lane >= 0 {
+	if e.lanes[lane] != nil || t.lane >= 0 {
 		return 0, fmt.Errorf("lane %d started twice", lane)
 	}
 	t.lane = int(lane)
-	if e.lanes[lane] == nil {
-		e.lanes[lane] = &envLane{}
-	}
-	e.lanes[lane].cancel = unsafe.Add(e.mem.Base(), uintptr(p))
-	e.lanes[lane].thread = t
+	e.lanes[lane] = &envLane{cancel: unsafe.Add(e.mem.Base(), uintptr(uint32(p))), thread: t}
 	return 0, nil
 }
 

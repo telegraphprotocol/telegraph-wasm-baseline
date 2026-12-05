@@ -30,7 +30,7 @@ static char *trap_str(wasm_trap_t *t, int *code) {
   return s;
 }
 
-wasm_engine_t *tg_engine_new(size_t max_wasm_stack, uint64_t mem_reservation, char **err) {
+wasm_engine_t *tg_engine_new(size_t max_wasm_stack, char **err) {
   wasm_config_t *c = wasm_config_new();
   // The pinned numerical / execution configuration of every score (see foundation_env.go).
   wasmtime_config_strategy_set(c, WASMTIME_STRATEGY_CRANELIFT);
@@ -45,8 +45,7 @@ wasm_engine_t *tg_engine_new(size_t max_wasm_stack, uint64_t mem_reservation, ch
   wasmtime_config_wasm_relaxed_simd_set(c, false);
   wasmtime_config_wasm_threads_set(c, true);
   wasmtime_config_shared_memory_set(c, true);
-  wasmtime_config_wasm_memory64_set(c, true);
-  if (mem_reservation > 0) wasmtime_config_memory_reservation_set(c, mem_reservation);
+  wasmtime_config_wasm_memory64_set(c, false);
   wasmtime_config_epoch_interruption_set(c, true);
   wasmtime_config_consume_fuel_set(c, false);
   wasmtime_config_parallel_compilation_set(c, true);
@@ -64,9 +63,9 @@ wasmtime_module_t *tg_module_new(wasm_engine_t *e, const uint8_t *b, size_t n, c
   return m;
 }
 
-wasmtime_sharedmemory_t *tg_sharedmemory_new(wasm_engine_t *e, uint64_t min_pages, uint64_t max_pages, bool is_64, char **err) {
+wasmtime_sharedmemory_t *tg_sharedmemory_new(wasm_engine_t *e, uint64_t min_pages, uint64_t max_pages, char **err) {
   wasm_memorytype_t *ty = NULL;
-  wasmtime_error_t *x = wasmtime_memorytype_new(min_pages, true, max_pages, is_64, true, 16, &ty);
+  wasmtime_error_t *x = wasmtime_memorytype_new(min_pages, true, max_pages, false, true, 16, &ty);
   if (x) { *err = err_str(x); return NULL; }
   wasmtime_sharedmemory_t *m = NULL;
   x = wasmtime_sharedmemory_new(e, ty, &m);
@@ -157,47 +156,6 @@ int tg_call(wasmtime_store_t *s, wasmtime_instance_t *inst, const char *name, in
   args[1].kind = WASMTIME_I32; args[1].of.i32 = a1;
   wasm_trap_t *t = NULL;
   wasmtime_error_t *x = wasmtime_func_call(ctx, &f.of.func, args, (size_t)nargs, NULL, 0, &t);
-  if (x) {
-    int st;
-    if (wasmtime_error_exit_status(x, &st)) *exit_code = st;
-    *err = err_str(x);
-    return 1;
-  }
-  if (t) { *err = trap_str(t, trap_code); return 1; }
-  return 0;
-}
-
-int tg_set_global_i64(wasmtime_store_t *s, wasmtime_instance_t *inst, const char *name, int64_t val, char **err) {
-  wasmtime_context_t *ctx = wasmtime_store_context(s);
-  wasmtime_extern_t ex;
-  if (!wasmtime_instance_export_get(ctx, inst, name, strlen(name), &ex) || ex.kind != WASMTIME_EXTERN_GLOBAL) {
-    *err = strdup("missing global export");
-    return 1;
-  }
-  wasmtime_val_t v;
-  v.kind = WASMTIME_I64;
-  v.of.i64 = val;
-  wasmtime_error_t *x = wasmtime_global_set(ctx, &ex.of.global, &v);
-  if (x) { *err = err_str(x); return 1; }
-  return 0;
-}
-
-int tg_call_i64(wasmtime_store_t *s, wasmtime_instance_t *inst, const char *name, int64_t a0, int optional,
-                char **err, int *exit_code, int *trap_code) {
-  wasmtime_context_t *ctx = wasmtime_store_context(s);
-  wasmtime_extern_t f;
-  *exit_code = -1;
-  *trap_code = -1;
-  if (!wasmtime_instance_export_get(ctx, inst, name, strlen(name), &f) || f.kind != WASMTIME_EXTERN_FUNC) {
-    if (optional) return 0;
-    *err = strdup("missing export");
-    return 1;
-  }
-  wasmtime_val_t arg;
-  arg.kind = WASMTIME_I64;
-  arg.of.i64 = a0;
-  wasm_trap_t *t = NULL;
-  wasmtime_error_t *x = wasmtime_func_call(ctx, &f.of.func, &arg, 1, NULL, 0, &t);
   if (x) {
     int st;
     if (wasmtime_error_exit_status(x, &st)) *exit_code = st;

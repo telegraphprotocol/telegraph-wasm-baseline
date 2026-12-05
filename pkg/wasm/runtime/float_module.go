@@ -119,7 +119,7 @@ func checkModuleImports(b []byte) (FloatModuleInfo, error) {
 			if err != nil {
 				return info, fmt.Errorf("memory section: %w", err)
 			}
-			info.MinMemoryPages, info.hasMemory = uint32(lim.Min), true
+			info.MinMemoryPages, info.hasMemory = lim.Min, true
 		case wasmbin.SecData:
 			info.DataBytes += int64(s.End - s.PayloadStart)
 		}

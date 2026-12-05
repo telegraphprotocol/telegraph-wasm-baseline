@@ -51,6 +51,7 @@ type DeterministicRuntime struct {
 	fnScore     api.Function
 	fnAlloc     api.Function
 	fnFree      api.Function
+	wasm        []byte // to load the module again after an interrupted call closed it
 }
 
 // NewDeterministic instantiates the comparator module from wasmBytes.
@@ -71,30 +72,41 @@ func NewDeterministicInterruptible(ctx context.Context, wasmBytes []byte) (*Dete
 	return newDeterministic(ctx, wasmBytes, cachedRuntimeConfig().WithCloseOnContextDone(true))
 }
 
+// comparatorMaxPages caps a comparator at 64 MiB: it does integer arithmetic
+// on two numbers, and wazero's default is 4 GiB per module.
+const comparatorMaxPages = 1024
+
 func newDeterministic(ctx context.Context, wasmBytes []byte, cfg wazero.RuntimeConfig) (*DeterministicRuntime, error) {
 	if len(wasmBytes) == 0 {
 		return nil, fmt.Errorf("wasm/runtime: empty comparator module")
 	}
 
-	wrt := wazero.NewRuntimeWithConfig(ctx, cfg)
-	mod, err := wrt.Instantiate(ctx, wasmBytes)
-	if err != nil {
+	wrt := wazero.NewRuntimeWithConfig(ctx, cfg.WithMemoryLimitPages(comparatorMaxPages))
+	r := &DeterministicRuntime{wrt: wrt, ownsRuntime: true, wasm: wasmBytes}
+	if err := r.instantiate(ctx); err != nil {
 		wrt.Close(ctx) //nolint:errcheck
-		return nil, fmt.Errorf("wasm/runtime: instantiating comparator module: %w", err)
+		return nil, err
+	}
+	return r, nil
+}
+
+// instantiate loads the module into r.wrt and looks up its exports.
+func (r *DeterministicRuntime) instantiate(ctx context.Context) error {
+	mod, err := r.wrt.Instantiate(ctx, r.wasm)
+	if err != nil {
+		return fmt.Errorf("wasm/runtime: instantiating comparator module: %w", err)
 	}
 
 	fn := mod.ExportedFunction(fnScoreDeterministic)
 	if fn == nil {
 		mod.Close(ctx) //nolint:errcheck
-		wrt.Close(ctx) //nolint:errcheck
-		return nil, fmt.Errorf("wasm/runtime: missing required export %q", fnScoreDeterministic)
+		return fmt.Errorf("wasm/runtime: missing required export %q", fnScoreDeterministic)
 	}
 
 	mem := mod.Memory()
 	if mem == nil {
 		mod.Close(ctx) //nolint:errcheck
-		wrt.Close(ctx) //nolint:errcheck
-		return nil, fmt.Errorf("wasm/runtime: comparator module exports no memory")
+		return fmt.Errorf("wasm/runtime: comparator module exports no memory")
 	}
 
 	// imw_alloc/imw_free are the module's own allocator. The spec buffer is
@@ -106,19 +118,11 @@ func newDeterministic(ctx context.Context, wasmBytes []byte, cfg wazero.RuntimeC
 	free := mod.ExportedFunction(fnIMWFree)
 	if alloc == nil || free == nil {
 		mod.Close(ctx) //nolint:errcheck
-		wrt.Close(ctx) //nolint:errcheck
-		return nil, fmt.Errorf("wasm/runtime: comparator module missing %q/%q", fnIMWAlloc, fnIMWFree)
+		return fmt.Errorf("wasm/runtime: comparator module missing %q/%q", fnIMWAlloc, fnIMWFree)
 	}
 
-	return &DeterministicRuntime{
-		wrt:         wrt,
-		ownsRuntime: true,
-		mod:         mod,
-		mem:         mem,
-		fnScore:     fn,
-		fnAlloc:     alloc,
-		fnFree:      free,
-	}, nil
+	r.mod, r.mem, r.fnScore, r.fnAlloc, r.fnFree = mod, mem, fn, alloc, free
+	return nil
 }
 
 // ScoreDeterministic compares a miner value against a truth value and returns
@@ -129,6 +133,13 @@ func newDeterministic(ctx context.Context, wasmBytes []byte, cfg wazero.RuntimeC
 // silently scores 0 and looks exactly like a wrong answer. Scaling is the
 // caller's responsibility (comparator.ScaleFloat).
 func (r *DeterministicRuntime) ScoreDeterministic(ctx context.Context, minerValue, truthValue int64, spec [2]int64) (int32, error) {
+	// An interruptible module whose call ran past its context is closed for
+	// good: load it again, so one slow call fails one score, not every later one.
+	if r.mod != nil && r.mod.IsClosed() {
+		if err := r.instantiate(ctx); err != nil {
+			return 0, err
+		}
+	}
 	if r.fnScore == nil {
 		return 0, fmt.Errorf("wasm/runtime: %s not exported", fnScoreDeterministic)
 	}

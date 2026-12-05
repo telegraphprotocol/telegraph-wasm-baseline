@@ -6,7 +6,6 @@ require (
 	github.com/ethereum/go-ethereum v1.16.7
 	github.com/rs/zerolog v1.35.1
 	github.com/tetratelabs/wazero v1.12.0
-	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (
