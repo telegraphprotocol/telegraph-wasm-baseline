@@ -82,7 +82,7 @@ Use the intent's actual class (`judgment`) and registered family prefix. The exp
   --foundation foundation/foundation.json \
   --score \
   --engine foundation/foundation_engine.wasm \
-  --engine-hash 7927d9c857e575ac21b3f2a7b6d5b2fa0d1af8f2c8dd68ef75078ff56ef9a5e8
+  --engine-hash 95436331aebd81ba5db9c21aa77fdf338cafbe270d574dd1299ab98a82f369bf
 ```
 
 Without `--score`, the tool checks structure only. With `--score` and the released engine, the tool loads the real released model and scores twice, requiring identical bits. It prints one JSON object containing the artifact's Ethereum **Keccak-256**, SHA-256 and validation manifest. Register the Keccak-256 of the final safetensors bytes; NIST SHA3-256 is different.
@@ -94,7 +94,7 @@ export FOUNDATION_MODEL_PATH="$PWD/foundation/foundation.json"
 export FOUNDATION_MODEL_HASH=ec915083f2861de46875bfafee1a9c93070d81d71a91cb22689a4adb4705b726
 export FOUNDATION_MODEL_VERSION=minicheck-deberta-v3-large
 export FOUNDATION_ENGINE_WASM_PATH="$PWD/foundation/foundation_engine.wasm"
-export FOUNDATION_ENGINE_WASM_HASH=7927d9c857e575ac21b3f2a7b6d5b2fa0d1af8f2c8dd68ef75078ff56ef9a5e8
+export FOUNDATION_ENGINE_WASM_HASH=95436331aebd81ba5db9c21aa77fdf338cafbe270d574dd1299ab98a82f369bf
 ./adapterexec --package runs/CODE_REVIEW/CODE_REVIEW.safetensors --listen 127.0.0.1:8080
 ```
 

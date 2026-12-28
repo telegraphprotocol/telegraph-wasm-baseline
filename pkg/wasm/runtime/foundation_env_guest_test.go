@@ -14,12 +14,12 @@ import (
 // 2 GiB, a load buffer landed at 2236008784, arrived as -2058958512 and was
 // refused as "guest pointer outside linear memory".
 func TestGuest_PointerAbove2GiB(t *testing.T) {
-	eng, err := wt.NewEngine(0)
+	eng, err := wt.NewEngine(0, 0)
 	if err != nil {
 		t.Skipf("no engine: %v", err)
 	}
 	const pages = 40000 // 2.44 GiB
-	mem, err := wt.NewSharedMemory(eng, pages, pages)
+	mem, err := wt.NewSharedMemory(eng, pages, pages, false)
 	if err != nil {
 		t.Skipf("cannot map %d pages: %v", pages, err)
 	}

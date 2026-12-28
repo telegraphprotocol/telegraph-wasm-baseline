@@ -61,7 +61,7 @@ func TestFoundation_NewAdapterWaitsForAnInUseOne(t *testing.T) {
 		t.Fatalf("while waiting, %d adapters resident, want 1", st.Resident)
 	}
 
-	f.releaseAdapter(env, rts[0]) // adapter 0's score ends
+	f.releaseAdapter(env, rts[0].hash) // adapter 0's score ends
 	select {
 	case r := <-second:
 		if r.err != nil {
@@ -70,7 +70,7 @@ func TestFoundation_NewAdapterWaitsForAnInUseOne(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("adapter 1 still waiting after adapter 0 was released")
 	}
-	f.releaseAdapter(env, rts[1])
+	f.releaseAdapter(env, rts[1].hash)
 	if st := f.CacheStats(); st.Resident != 1 || st.Evictions == 0 {
 		t.Fatalf("after the swap: resident %d evictions %d, want 1 and >0", st.Resident, st.Evictions)
 	}
@@ -84,9 +84,10 @@ func TestFoundation_WaitForRoomTimesOutAsBusyNotAdapterFault(t *testing.T) {
 	if _, err := f.acquireAdapter(ctx, env, rts[0]); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(ScoreTimeoutEnv, "300ms")
+	waitCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond) // the caller's clock, the only limit on a wait
+	defer cancel()
 	start := time.Now()
-	_, err := f.acquireAdapter(ctx, env, rts[1])
+	_, err := f.acquireAdapter(waitCtx, env, rts[1])
 	if !errors.Is(err, ErrAdapterBudgetUnavailable) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("timed-out wait: %v", err)
 	}
@@ -100,11 +101,11 @@ func TestFoundation_WaitForRoomTimesOutAsBusyNotAdapterFault(t *testing.T) {
 		t.Fatalf("a timed-out wait left %d resident, want 1", st.Resident)
 	}
 
-	f.releaseAdapter(env, rts[0]) // once room opens the same adapter loads
+	f.releaseAdapter(env, rts[0].hash) // once room opens the same adapter loads
 	if _, err := f.acquireAdapter(ctx, env, rts[1]); err != nil {
 		t.Fatalf("after the release: %v", err)
 	}
-	f.releaseAdapter(env, rts[1])
+	f.releaseAdapter(env, rts[1].hash)
 }
 
 func TestFoundation_WaitForRoomEndsWithTheCallersContext(t *testing.T) {
@@ -124,7 +125,7 @@ func TestFoundation_WaitForRoomEndsWithTheCallersContext(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the wait ignored its context")
 	}
-	f.releaseAdapter(env, rts[0])
+	f.releaseAdapter(env, rts[0].hash)
 }
 
 // Several adapters waiting at once are all let through, one by one, as scores end.
@@ -159,15 +160,15 @@ func TestFoundation_ManyWaitersAllGetThrough(t *testing.T) {
 		t.Fatalf("waiter %d got through while the only slot was in use (err=%v)", r.i, r.err)
 	case <-time.After(300 * time.Millisecond):
 	}
-	f.releaseAdapter(env, rts[0])
-	// Waiters wake in no fixed order: whichever gets through finishes its score, which lets the next.
+	f.releaseAdapter(env, rts[0].hash)
+	// Each waiter that gets through finishes its score, which lets the next one in line.
 	for n := 1; n < len(rts); n++ {
 		select {
 		case r := <-results:
 			if r.err != nil {
 				t.Fatalf("waiter %d: %v", r.i, r.err)
 			}
-			f.releaseAdapter(env, rts[r.i])
+			f.releaseAdapter(env, rts[r.i].hash)
 		case <-time.After(20 * time.Second):
 			t.Fatalf("only %d of %d waiters got through", n-1, len(rts)-1)
 		}

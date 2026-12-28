@@ -19,6 +19,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/telegraphprotocol/telegraph-wasm-baseline/pkg/perftrace"
+	"github.com/telegraphprotocol/telegraph-wasm-baseline/pkg/wasm/wasmbin"
 )
 
 // The shared Foundation Model: ONE frozen F32 graph (MiniCheck-DeBERTa-v3-Large, LoRA
@@ -35,7 +36,7 @@ import (
 // Engine ABI 3 (engines/foundation): a wasm32-wasip1-threads command importing one shared
 // memory (env.memory) and the tg host protocol; see foundation_env.go.
 const (
-	FoundationABIVersion = 3
+	FoundationABIVersion = 4
 
 	// Env: the pinned foundation. FOUNDATION_MODEL_PATH is the foundation manifest
 	// (foundation.json, written by tools/minicheck/export_foundation.py) and
@@ -47,27 +48,26 @@ const (
 	FoundationModelVersionEnv = "FOUNDATION_MODEL_VERSION"
 	FoundationEngineWasmEnv   = "FOUNDATION_ENGINE_WASM_PATH"
 	FoundationEngineHashEnv   = "FOUNDATION_ENGINE_WASM_HASH"
-	// FoundationLanesEnv is how many engine threads score at once over the one resident
-	// weight set (batch 1 each; a score's bits do not depend on it). Unset: DefaultLanes,
-	// one per physical core this process may run on.
+	// FoundationLanesEnv is how many engine threads collaborate over the one resident
+	// weight set (0 ULP invariant to lane count). Unset: DefaultLanes, one per physical
+	// core this process may run on.
 	FoundationLanesEnv = "FOUNDATION_LANES"
 	// FoundationMemoryEnv caps the environment's shared linear memory (MiB, default
-	// DefaultFoundationMemoryMiB, at most the wasm32 4 GiB).
+	// DefaultFoundationMemoryMiB; at most 64 GiB on Memory64, further bounded by the
+	// engine artifact's declared maximum).
 	FoundationMemoryEnv = "FOUNDATION_MEMORY_MIB"
-	MaxFoundationLanes  = 16
-	// DefaultFoundationMemoryMiB is the environment's memory cap: the MiniCheck weights are
-	// 1.62 GiB, the parsed plan and per-lane workspaces ~0.6 GiB, the adapter cache bounded
-	// by FOUNDATION_DELTA_CACHE_BYTES.
-	DefaultFoundationMemoryMiB = 3584
+	MaxFoundationLanes  = 64
+	// DefaultFoundationMemoryMiB is the Memory64 shared linear memory cap: ~1.8 GiB for
+	// packed MiniCheck weights + precomputed rel_proj, up to 1.5 GiB for permanent
+	// resident adapters, and shared batch activation workspaces.
+	DefaultFoundationMemoryMiB = 6144
 
-	// The bounded resident adapter cache: how many Evaluator adapters the environment keeps
-	// loaded at once, and their bytes. Past either bound the least recently scored adapter
-	// not in use is unloaded, logged, and reloaded from its validated package on its next
-	// score.
+	// The bounded resident adapter cache: keyed permanently by wasm_hash so every active
+	// adapter (~3.5-13 MB sparse rank-r + rel_A) stays resident with zero evictions.
 	FoundationDeltaCacheMaxEnv   = "FOUNDATION_DELTA_CACHE_MAX"
 	FoundationDeltaCacheBytesEnv = "FOUNDATION_DELTA_CACHE_BYTES"
-	DefaultDeltaCacheMax         = 16
-	DefaultDeltaCacheBytes       = int64(512) << 20
+	DefaultDeltaCacheMax         = 256
+	DefaultDeltaCacheBytes       = int64(1536) << 20
 
 	// FoundationManifestFormat is the manifest format this node reads.
 	FoundationManifestFormat = "tg-foundation-v3"
@@ -180,6 +180,20 @@ func availableMemoryBytes() int64 {
 // foundation environment and the adapter budget size themselves from one number.
 func AvailableMemoryBytes() int64 { return availableMemoryBytes() }
 
+func defaultFoundationMemoryMiB() int {
+	mib := DefaultFoundationMemoryMiB
+	if avail := availableMemoryBytes(); avail > 0 && avail < 8<<30 {
+		clamped := int((avail * 3 / 4) >> 20)
+		if clamped < 1024 {
+			clamped = 1024
+		}
+		if clamped < mib {
+			mib = clamped
+		}
+	}
+	return mib
+}
+
 // FoundationResidentBytes is the RAM the shared MiniCheck environment will hold
 // (the configured FOUNDATION_MEMORY_MIB cap), 0 when no foundation is configured.
 func FoundationResidentBytes() int64 {
@@ -189,7 +203,7 @@ func FoundationResidentBytes() int64 {
 	}
 	mib := c.MemoryMiB
 	if mib <= 0 {
-		mib = DefaultFoundationMemoryMiB
+		mib = defaultFoundationMemoryMiB()
 	}
 	return int64(mib) << 20
 }
@@ -211,7 +225,7 @@ func FoundationConfigFromEnv(tokenizerHash string) (FoundationConfig, error) {
 		TokenizerSH:     tokenizerHash,
 		DeltaCacheMax:   DefaultDeltaCacheMax,
 		DeltaCacheBytes: DefaultDeltaCacheBytes,
-		MemoryMiB:       DefaultFoundationMemoryMiB,
+		MemoryMiB:       defaultFoundationMemoryMiB(),
 	}
 	for k, why := range retiredFoundationEnv {
 		if strings.TrimSpace(os.Getenv(k)) != "" {
@@ -239,8 +253,8 @@ func FoundationConfigFromEnv(tokenizerHash string) (FoundationConfig, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv(FoundationMemoryEnv)); v != "" {
 		n, err := strconv.Atoi(v)
-		if err != nil || n < 64 || n > 4096 {
-			return c, fmt.Errorf("%s=%q: want MiB in 64..4096", FoundationMemoryEnv, v)
+		if err != nil || n < 64 || n > 65536 {
+			return c, fmt.Errorf("%s=%q: want MiB in 64..65536", FoundationMemoryEnv, v)
 		}
 		c.MemoryMiB = n
 	}
@@ -303,16 +317,20 @@ type Foundation struct {
 	art      envArtifacts
 	weightSt os.FileInfo
 
-	mu     sync.Mutex // guards env / closed / adapters / handles
+	mu     sync.Mutex // guards env / closed / adapters / handles / line
 	env    *foundationEnv
 	closed bool
-	// adapters is the resident cache of the live environment (cleared on rebuild).
-	adapters   map[*LoRARuntime]*residentAdapter
-	nextHandle uint32
-	tick       uint64
-	resBytes   uint64
-	ctlMu      sync.Mutex    // one control request at a time
-	freed      chan struct{} // closed (and replaced) when room may have opened: a score ended, an adapter was dropped, the environment changed
+	// adapters is the resident cache of the live environment keyed by lowercase wasm_hash
+	// (cleared on rebuild). Multiple LoRARuntime handles for the same wasm_hash share one
+	// resident guest adapter with reference/pin counting and zero duplicate OP_LOAD calls.
+	adapters       map[string]*residentAdapter
+	nextHandle     uint32
+	tick           uint64
+	resBytes       uint64
+	ctlMu          sync.Mutex // one control request at a time
+	line           slotLine   // loads waiting for a slot, first come first served
+	laneq          *laneQueue // batch queue (all engine lanes collaborate on each active batch)
+	maxBatchTokens int        // token cap per micro-batch (defaults to DefaultMaxBatchTokens)
 
 	envsBuilt      atomic.Int64
 	cacheLoads     atomic.Int64
@@ -321,6 +339,7 @@ type Foundation struct {
 }
 
 type residentAdapter struct {
+	hash    string
 	handle  uint32
 	bytes   uint64
 	lastUse uint64
@@ -503,10 +522,10 @@ func LoadFoundation(ctx context.Context, cfg FoundationConfig) (*Foundation, err
 		cfg.DeltaCacheBytes = DefaultDeltaCacheBytes
 	}
 	if cfg.MemoryMiB <= 0 {
-		cfg.MemoryMiB = DefaultFoundationMemoryMiB
+		cfg.MemoryMiB = defaultFoundationMemoryMiB()
 	}
-	if cfg.MemoryMiB > 4096 {
-		cfg.MemoryMiB = 4096
+	if cfg.MemoryMiB > 65536 {
+		cfg.MemoryMiB = 65536
 	}
 	engine, err := os.ReadFile(cfg.EnginePath)
 	if err != nil {
@@ -528,7 +547,7 @@ func LoadFoundation(ctx context.Context, cfg FoundationConfig) (*Foundation, err
 		return nil, fmt.Errorf("wasm/runtime: foundation engine: %w", err)
 	}
 	f := &Foundation{cfg: cfg, manifest: m, rt: rt, art: envArtifacts{graph: graph, weights: wf, wsize: m.WeightsBytes},
-		weightSt: wst, adapters: map[*LoRARuntime]*residentAdapter{}}
+		weightSt: wst, adapters: map[string]*residentAdapter{}, laneq: newLaneQueue(1), maxBatchTokens: DefaultMaxBatchTokens}
 	env, spec, err := f.startEnv()
 	if err != nil {
 		f.closeFiles()
@@ -606,9 +625,9 @@ func (f *Foundation) liveEnv() (*foundationEnv, error) {
 	}
 	old := f.env
 	f.env = nil
-	f.adapters = map[*LoRARuntime]*residentAdapter{}
+	f.adapters = map[string]*residentAdapter{}
 	f.resBytes = 0
-	f.signalFreedLocked()
+	f.line.wakeAll() // waiters of the old environment must see it is gone
 	if old != nil {
 		go old.close()
 	}
@@ -658,7 +677,21 @@ func CheckFoundationEngine(b []byte) error {
 	if err != nil {
 		return err
 	}
-	for _, name := range []string{fnStart, "wasi_thread_start"} {
+	rawImps, err := wasmbin.Imports(b)
+	if err != nil {
+		return err
+	}
+	mem64 := false
+	for _, im := range rawImps {
+		if im.Module == "env" && im.Name == "memory" {
+			mem64 = im.Memory64
+		}
+	}
+	req := []string{fnStart, "wasi_thread_start"}
+	if mem64 {
+		req = []string{fnStart, "tg_lane", "__stack_pointer"}
+	}
+	for _, name := range req {
 		if _, ok := exps[name]; !ok {
 			return fmt.Errorf("missing export %q (ABI %d)", name, FoundationABIVersion)
 		}
@@ -738,9 +771,23 @@ func (f *Foundation) Expect(class string) LoRAExpect {
 
 // acquireAdapter makes rt resident in env and pins it for one score. Before a load, the
 // least recently scored unpinned adapters are unloaded until the new one fits the bounds.
+// A load that finds no room joins the line and gets a slot in arrival order. The wait has no
+// limit of its own: it ends with the caller's context, and the line keeps moving because every
+// running score and load is cut off by FloatScoreTimeout.
 func (f *Foundation) acquireAdapter(ctx context.Context, env *foundationEnv, rt *LoRARuntime) (uint32, error) {
-	var waitCtx context.Context
 	var need uint64
+	var turn *slotTurn     // our place in the line, set once we have to wait
+	var resumeClock func() // restarts the evaluation's time budget once the wait is over
+	defer func() {
+		if turn != nil {
+			f.mu.Lock()
+			f.line.leave(turn) // gave up or failed: do not hold the line
+			f.mu.Unlock()
+		}
+		if resumeClock != nil {
+			resumeClock()
+		}
+	}()
 	for {
 		f.mu.Lock()
 		if f.env != env {
@@ -748,59 +795,71 @@ func (f *Foundation) acquireAdapter(ctx context.Context, env *foundationEnv, rt 
 			return 0, errEnvRetired
 		}
 		f.tick++
-		if r, ok := f.adapters[rt]; ok {
+		key := rt.hash
+		if r, ok := f.adapters[key]; ok {
 			r.pins++
 			r.lastUse = f.tick
 			ld := r.loading
 			f.mu.Unlock()
 			<-ld
 			if r.err != nil {
-				f.releaseAdapter(env, rt)
+				f.releaseAdapter(env, key)
 				return 0, r.err
 			}
 			return r.handle, nil
 		}
 		need = rt.GuestBytes()
-		if f.roomLocked(need) {
+		if f.roomLocked(need) && f.line.mayTake(turn) {
+			if turn != nil {
+				f.line.leave(turn)
+			}
+			if resumeClock != nil {
+				resumeClock() // the slot is ours: loading and scoring count against the budget again
+			}
 			break // f.mu stays held
 		}
-		// Every resident adapter that could make room is mid-score: wait for one to end
-		// (bounded by the per-call timeout) instead of loading over the bound.
-		freed := f.freedLocked()
-		inUse := len(f.adapters)
+		joined := turn == nil
+		if joined {
+			turn = f.line.join()
+			resumeClock = pauseBudgetClock(ctx)
+		}
+		inUse, ahead, wake := len(f.adapters), f.line.ahead(), turn.wake
 		f.mu.Unlock()
-		if waitCtx == nil {
-			var cancel context.CancelFunc
-			waitCtx, cancel = context.WithTimeout(ctx, FloatScoreTimeout())
-			defer cancel()
-			log.Info().Str("for_adapter", short(rt.hash)).Int("in_use", inUse).Int("max_entries", f.cfg.DeltaCacheMax).Int64("max_bytes", f.cfg.DeltaCacheBytes).
-				Msg("[foundation] no room for the adapter while every resident one is mid-score: waiting for one to finish")
+		if joined {
+			log.Info().Str("for_adapter", short(rt.hash)).Int("in_use", inUse).Int("ahead", ahead).Int("max_entries", f.cfg.DeltaCacheMax).Int64("max_bytes", f.cfg.DeltaCacheBytes).
+				Msg("[foundation] no room for the adapter: waiting in line for a slot")
 		}
 		select {
-		case <-freed:
-		case <-waitCtx.Done():
-			return 0, fmt.Errorf("%w: no room for adapter %s, %d resident adapters still scoring: %w", ErrAdapterBudgetUnavailable, short(rt.hash), inUse, waitCtx.Err())
+		case <-wake:
+		case <-ctx.Done():
+			log.Warn().Str("for_adapter", short(rt.hash)).Str("work", workOf(ctx).String()).Dur("waited", time.Since(turn.since)).Int("in_use", inUse).Err(ctx.Err()).
+				Msg("[foundation] the wait for an adapter slot ended before a slot was free: the caller's clock or shutdown ended it, a free retry, never the adapter's fault")
+			return 0, fmt.Errorf("%w: no room for adapter %s, %d resident adapters still scoring: %w", ErrAdapterBudgetUnavailable, short(rt.hash), inUse, ctx.Err())
 		}
 	}
 	var victims []*residentAdapter
 	for len(f.adapters)+1 > f.cfg.DeltaCacheMax || f.resBytes+need > uint64(f.cfg.DeltaCacheBytes) {
-		v, vrt := f.lruVictim()
+		v, vkey := f.lruVictim()
 		if v == nil {
-			break // everything resident is in use: bounded by the lane count, logged below
+			break // everything resident is in use: bounded by active sweep, logged below
 		}
-		delete(f.adapters, vrt)
+		delete(f.adapters, vkey)
 		f.resBytes -= v.bytes
 		victims = append(victims, v)
 		f.cacheEvictions.Add(1)
-		log.Info().Str("evicted_adapter", short(vrt.hash)).Str("for_adapter", short(rt.hash)).Uint64("delta_bytes", v.bytes).
+		log.Info().Str("evicted_adapter", short(vkey)).Str("for_adapter", short(rt.hash)).Uint64("delta_bytes", v.bytes).
 			Int("resident", len(f.adapters)).Uint64("resident_bytes", f.resBytes).Int("max_entries", f.cfg.DeltaCacheMax).
 			Int64("max_bytes", f.cfg.DeltaCacheBytes).Msg("[foundation] adapter cache bound reached: unloaded the least recently scored adapter (reloaded from its validated package on its next score)")
 	}
 	f.nextHandle++
-	r := &residentAdapter{handle: f.nextHandle, bytes: need, lastUse: f.tick, pins: 1, loading: make(chan struct{})}
-	f.adapters[rt] = r
+	key := rt.hash
+	r := &residentAdapter{hash: key, handle: f.nextHandle, bytes: need, lastUse: f.tick, pins: 1, loading: make(chan struct{})}
+	f.adapters[key] = r
 	f.resBytes += need
 	f.mu.Unlock()
+	if turn != nil {
+		log.Info().Str("for_adapter", short(rt.hash)).Dur("waited", time.Since(turn.since)).Msg("[foundation] the adapter got its slot after waiting in line")
+	}
 
 	f.ctlMu.Lock()
 	for _, v := range victims {
@@ -831,10 +890,10 @@ func (f *Foundation) acquireAdapter(ctx context.Context, env *foundationEnv, rt 
 	close(r.loading)
 	if r.err != nil {
 		f.mu.Lock()
-		if f.adapters[rt] == r {
-			delete(f.adapters, rt)
+		if f.adapters[key] == r {
+			delete(f.adapters, key)
 			f.resBytes -= r.bytes
-			f.signalFreedLocked()
+			f.line.wakeFront()
 		}
 		f.mu.Unlock()
 		return 0, r.err
@@ -842,25 +901,25 @@ func (f *Foundation) acquireAdapter(ctx context.Context, env *foundationEnv, rt 
 	return r.handle, nil
 }
 
-func (f *Foundation) lruVictim() (*residentAdapter, *LoRARuntime) {
+func (f *Foundation) lruVictim() (*residentAdapter, string) {
 	var victim *residentAdapter
-	var vrt *LoRARuntime
-	for rt, r := range f.adapters {
+	var vkey string
+	for k, r := range f.adapters {
 		if r.pins > 0 {
 			continue
 		}
 		if victim == nil || r.lastUse < victim.lastUse {
-			victim, vrt = r, rt
+			victim, vkey = r, k
 		}
 	}
-	return victim, vrt
+	return victim, vkey
 }
 
-func (f *Foundation) releaseAdapter(env *foundationEnv, rt *LoRARuntime) {
+func (f *Foundation) releaseAdapter(env *foundationEnv, hash string) {
 	f.mu.Lock()
-	if r, ok := f.adapters[rt]; ok && f.env == env && r.pins > 0 {
+	if r, ok := f.adapters[hash]; ok && f.env == env && r.pins > 0 {
 		r.pins--
-		f.signalFreedLocked()
+		f.line.wakeFront()
 	}
 	f.mu.Unlock()
 }
@@ -884,21 +943,6 @@ func (f *Foundation) roomLocked(need uint64) bool {
 	return n == 0 || (n+1 <= f.cfg.DeltaCacheMax && b+need <= uint64(f.cfg.DeltaCacheBytes))
 }
 
-// freedLocked is the channel a waiter blocks on; signalFreedLocked wakes every waiter.
-func (f *Foundation) freedLocked() chan struct{} {
-	if f.freed == nil {
-		f.freed = make(chan struct{})
-	}
-	return f.freed
-}
-
-func (f *Foundation) signalFreedLocked() {
-	if f.freed != nil {
-		close(f.freed)
-		f.freed = nil
-	}
-}
-
 // loraGuestReason maps the engine's "reason: detail" message to a reason.
 func loraGuestReason(msg string) string {
 	if i := strings.IndexByte(msg, ':'); i > 0 {
@@ -907,64 +951,218 @@ func loraGuestReason(msg string) string {
 	return LoRAReasonBadHeader
 }
 
-// score runs one score of rt on ids under the per-score deadline. A request interrupted by
-// another request's fault (the environment was retired) runs once more on a fresh
-// environment: the same foundation, adapter and input, so the same bits.
-func (f *Foundation) score(ctx context.Context, rt *LoRARuntime, ids []int64) (ModelScore, error) {
+// ScoreMultiAdapter scores seqs across all adapters (`out[k][b]` is adapter k's exact 0-ULP
+// score on seqs[b]). Per Gate 0 roofline measurements, each unique wasm_hash adapter is scored
+// via ScoreTokensBatch (preserving L2/L3 locality while deduplicating identical adapter hashes).
+func (f *Foundation) ScoreMultiAdapter(ctx context.Context, adapters []*LoRARuntime, seqs [][]int64) ([][]ModelScore, error) {
+	if f == nil {
+		return nil, fmt.Errorf("wasm/runtime: foundation is nil")
+	}
+	if len(adapters) == 0 {
+		return nil, nil
+	}
+	if len(seqs) == 0 {
+		return make([][]ModelScore, len(adapters)), nil
+	}
+	for i, rt := range adapters {
+		if rt == nil || rt.adapter == nil {
+			return nil, fmt.Errorf("wasm/runtime: lora adapter %d is not loaded", i)
+		}
+		if rt.f != f {
+			return nil, fmt.Errorf("wasm/runtime: lora adapter %d belongs to a different foundation", i)
+		}
+	}
+
+	type hashCap struct {
+		hash   string
+		maxTok int
+	}
+	rowByKey := make(map[hashCap][]ModelScore, len(adapters))
+	out := make([][]ModelScore, len(adapters))
+	for i, rt := range adapters {
+		k := hashCap{hash: rt.hash, maxTok: rt.MaxTokens()}
+		if row, ok := rowByKey[k]; ok {
+			cp := make([]ModelScore, len(row))
+			copy(cp, row)
+			out[i] = cp
+			continue
+		}
+		row, err := rt.ScoreTokensBatch(ctx, seqs)
+		if err != nil {
+			return nil, err
+		}
+		rowByKey[k] = row
+		cp := make([]ModelScore, len(row))
+		copy(cp, row)
+		out[i] = cp
+	}
+	return out, nil
+}
+
+// DefaultMaxBatchTokens bounds total tokens per guest micro-batch so large
+// caller batches cannot hold the single collaborative engine slot indefinitely
+// or spike guest activation workspace RAM, while keeping SIMD128 GEMM saturated.
+const DefaultMaxBatchTokens = 1024
+
+func (f *Foundation) batchTokenCap() int {
+	if f != nil && f.maxBatchTokens > 0 {
+		return f.maxBatchTokens
+	}
+	return DefaultMaxBatchTokens
+}
+
+func splitTokenBatches(seqs [][]int64, maxTokens int) [][][]int64 {
+	if len(seqs) <= 1 || maxTokens <= 0 {
+		return [][][]int64{seqs}
+	}
+	var chunks [][][]int64
+	start, tokSum := 0, 0
+	for i, s := range seqs {
+		n := len(s)
+		if i > start && tokSum+n > maxTokens {
+			chunks = append(chunks, seqs[start:i])
+			start, tokSum = i, 0
+		}
+		tokSum += n
+	}
+	chunks = append(chunks, seqs[start:])
+	return chunks
+}
+
+func batchTokenCost(seqs [][]int64) int {
+	n := 0
+	for _, s := range seqs {
+		n += len(s)
+	}
+	if n < 64 {
+		return 64
+	}
+	return n
+}
+
+// scoreBatch runs one adapter over a ragged batch of already-truncated token
+// sequences, splitting oversized batches into token-budgeted micro-batches so
+// other work classes (e.g. miner validation) can interleave at chunk boundaries
+// with exact 0-ULP invariance.
+func (f *Foundation) scoreBatch(ctx context.Context, rt *LoRARuntime, seqs [][]int64) ([]ModelScore, error) {
+	chunks := splitTokenBatches(seqs, f.batchTokenCap())
+	if len(chunks) == 1 {
+		return f.scoreBatchChunk(ctx, rt, chunks[0])
+	}
+	out := make([]ModelScore, 0, len(seqs))
+	for _, chunk := range chunks {
+		part, err := f.scoreBatchChunk(ctx, rt, chunk)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, part...)
+	}
+	return out, nil
+}
+
+func (f *Foundation) scoreBatchChunk(ctx context.Context, rt *LoRARuntime, seqs [][]int64) ([]ModelScore, error) {
 	for attempt := 0; ; attempt++ {
-		s, err := f.scoreOnce(ctx, rt, ids)
+		out, err := f.scoreBatchOnce(ctx, rt, seqs)
 		if errors.Is(err, errEnvRetired) && attempt == 0 && ctx.Err() == nil {
 			continue
 		}
-		return s, err
+		return out, err
 	}
 }
 
-func (f *Foundation) scoreOnce(ctx context.Context, rt *LoRARuntime, ids []int64) (ModelScore, error) {
+func (f *Foundation) scoreBatchOnce(ctx context.Context, rt *LoRARuntime, seqs [][]int64) ([]ModelScore, error) {
 	if err := ctx.Err(); err != nil {
-		return ModelScore{}, fmt.Errorf("wasm/runtime: foundation score stopped: %w", err)
+		return nil, fmt.Errorf("wasm/runtime: foundation score stopped: %w", err)
 	}
 	env, err := f.liveEnv()
 	if err != nil {
-		return ModelScore{}, err
+		return nil, err
 	}
+	work := workOf(ctx)
+	tl := time.Now()
+	releaseLane, err := f.laneq.acquireCost(ctx, work, batchTokenCost(seqs))
+	if err != nil {
+		return nil, fmt.Errorf("wasm/runtime: scoring lane: %w", err)
+	}
+	defer releaseLane()
+	laneWait := time.Since(tl)
+
+	ts := time.Now()
 	h, err := f.acquireAdapter(ctx, env, rt)
 	if err != nil {
 		if errors.Is(err, errEnvRetired) {
-			return ModelScore{}, err
+			return nil, err
 		}
-		return ModelScore{}, fmt.Errorf("wasm/runtime: lora adapter: %w", err)
+		return nil, fmt.Errorf("wasm/runtime: lora adapter: %w", err)
 	}
-	defer f.releaseAdapter(env, rt)
+	defer f.releaseAdapter(env, rt.hash)
+	slotWait := time.Since(ts)
+
 	tw := time.Now()
-	res := env.score(ctx, h, ids, FloatScoreTimeout())
+	res := env.scoreBatch(ctx, h, seqs, FloatScoreTimeout())
+	runDur := time.Since(tw)
 	perftrace.Span(ctx, "score_call", "", tw, 0)
+	f.logScore(rt, work, laneWait, slotWait, runDur, res.err)
 	if res.err != nil {
-		if ctx.Err() != nil && !errors.Is(res.err, errEnvRetired) {
-			return ModelScore{}, fmt.Errorf("wasm/runtime: foundation score stopped: %w", ctx.Err())
+		if ctx.Err() != nil && !errors.Is(res.err, errEnvRetired) && !errors.Is(res.err, ErrAdapterBudgetUnavailable) {
+			return nil, fmt.Errorf("wasm/runtime: foundation score stopped: %w", ctx.Err())
 		}
-		return ModelScore{}, res.err
+		return nil, res.err
 	}
 	if res.status == envStatusNoAdapter {
-		return ModelScore{}, fmt.Errorf("wasm/runtime: foundation: adapter %s was not resident (%s)", short(rt.hash), res.msg)
+		return nil, fmt.Errorf("wasm/runtime: foundation: adapter %s was not resident (%s)", short(rt.hash), res.msg)
 	}
 	if res.status != envStatusOK {
-		return ModelScore{}, res.error("score")
+		return nil, res.error("score")
 	}
-	return NewModelScoreFromBits(res.bits)
+	out := make([]ModelScore, len(seqs))
+	for si := range seqs {
+		sc, err := NewModelScoreFromBits(res.bits[si])
+		if err != nil {
+			return nil, err
+		}
+		out[si] = sc
+	}
+	return out, nil
 }
 
-// unload drops rt from the resident cache.
+// score runs one score of rt on ids under the per-score deadline.
+func (f *Foundation) score(ctx context.Context, rt *LoRARuntime, ids []int64) (ModelScore, error) {
+	out, err := f.scoreBatch(ctx, rt, [][]int64{ids})
+	if err != nil {
+		return ModelScore{}, err
+	}
+	return out[0], nil
+}
+
+// logScore says where one score spent its time: waiting for a lane, waiting for or loading into a
+// slot, and running. A slow or failed one is logged at info or warn so a stall can be placed.
+func (f *Foundation) logScore(rt *LoRARuntime, work WorkClass, laneWait, slotWait, run time.Duration, err error) {
+	ev := log.Debug()
+	switch {
+	case err != nil:
+		ev = log.Warn().Err(err)
+	case laneWait >= laneWaitLogMin || slotWait >= laneWaitLogMin || run >= slowScoreLog:
+		ev = log.Info()
+	}
+	ev.Str("adapter", short(rt.hash)).Str("work", work.String()).Dur("lane_wait", laneWait).Dur("slot_wait_and_load", slotWait).Dur("run", run).
+		Msg("[foundation] score: time in the lane queue, in the slot line and load, and running")
+}
+
+// slowScoreLog is the running time from which a score is logged at info.
+const slowScoreLog = time.Minute
+
+// unload is retained for tests that explicitly evict a specific adapter hash when unpinned.
 func (f *Foundation) unload(rt *LoRARuntime) {
 	f.mu.Lock()
 	env := f.env
-	r, ok := f.adapters[rt]
+	r, ok := f.adapters[rt.hash]
 	if ok && r.pins == 0 && env != nil {
-		delete(f.adapters, rt)
+		delete(f.adapters, rt.hash)
 		f.resBytes -= r.bytes
-		f.signalFreedLocked()
+		f.line.wakeFront()
 	} else {
-		ok = false // in use: evicted by the bound later (its runtime is closed, never scored again)
+		ok = false
 	}
 	f.mu.Unlock()
 	if ok && r.err == nil {
@@ -987,7 +1185,7 @@ func (f *Foundation) Close(ctx context.Context) error {
 	f.closed = true
 	env := f.env
 	f.env = nil
-	f.signalFreedLocked()
+	f.line.wakeAll()
 	f.mu.Unlock()
 	if env != nil {
 		env.close()

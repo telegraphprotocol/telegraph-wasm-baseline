@@ -413,7 +413,7 @@ func TestFoundation_EngineValidatesRequests(t *testing.T) {
 			t.Fatalf("%s: status %d err %v msg %q", name, res.status, res.err, res.msg)
 		}
 	}
-	if res := env.score(context.Background(), 4242, []int64{1, 2}, time.Minute); res.status != envStatusNoAdapter {
+	if res := env.scoreBatch(context.Background(), 4242, [][]int64{{1, 2}}, time.Minute); res.status != envStatusNoAdapter {
 		t.Fatalf("unknown handle: status %d %q %v", res.status, res.msg, res.err)
 	}
 	if _, err := rt.ScoreTokens(context.Background(), []int64{1, 5, 2}); err != nil {
@@ -478,14 +478,14 @@ func TestFoundationConfigFromEnv(t *testing.T) {
 	t.Setenv(FoundationEngineWasmEnv, "/x/e.wasm")
 	t.Setenv(FoundationEngineHashEnv, strings.Repeat("b", 64))
 	c, err = FoundationConfigFromEnv("t")
-	if err != nil || c.Lanes != DefaultLanes(poolCPUs()) || c.MemoryMiB != DefaultFoundationMemoryMiB {
+	if err != nil || c.Lanes != DefaultLanes(poolCPUs()) || c.MemoryMiB != defaultFoundationMemoryMiB() {
 		t.Fatalf("defaults: %+v %v", c, err)
 	}
 	t.Setenv(FoundationLanesEnv, "6")
 	if c, err = FoundationConfigFromEnv("t"); err != nil || c.Lanes != 6 {
 		t.Fatalf("lanes: %+v %v", c, err)
 	}
-	for _, v := range []string{"0", "17", "x"} {
+	for _, v := range []string{"0", "65", "x"} {
 		t.Setenv(FoundationLanesEnv, v)
 		if _, err := FoundationConfigFromEnv("t"); err == nil {
 			t.Fatalf("lanes %q accepted", v)
@@ -501,7 +501,7 @@ func TestFoundationConfigFromEnv(t *testing.T) {
 	if _, err := FoundationConfigFromEnv("t"); err == nil {
 		t.Fatal("retired FOUNDATION_INTERRUPT accepted")
 	}
-	if DefaultLanes(1) != 1 || DefaultLanes(8) != 4 || DefaultLanes(64) != MaxFoundationLanes {
+	if DefaultLanes(1) != 1 || DefaultLanes(8) != 4 || DefaultLanes(256) != MaxFoundationLanes {
 		t.Fatal("DefaultLanes")
 	}
 }

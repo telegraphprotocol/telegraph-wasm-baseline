@@ -43,7 +43,7 @@ type envSpec struct {
 
 type envResult struct {
 	status int32
-	bits   uint32
+	bits   []uint32
 	msg    string
 	err    error
 }
@@ -62,7 +62,7 @@ func startFoundationEnv(*envRuntime, envSpec, envArtifacts) (*foundationEnv, str
 }
 func (*foundationEnv) memoryBytes() uint64 { return 0 }
 func (*foundationEnv) close()              {}
-func (*foundationEnv) score(context.Context, uint32, []int64, time.Duration) envResult {
+func (*foundationEnv) scoreBatch(context.Context, uint32, [][]int64, time.Duration) envResult {
 	return envResult{err: errNoCgo}
 }
 func (*foundationEnv) control(uint32, uint32, []byte, time.Duration) (envResult, int64) {

@@ -39,7 +39,7 @@ const (
 
 	// FloatDefaultScoreTimeout bounds every single score, whatever the
 	// caller's own deadline: ADAPTER_SCORE_TIMEOUT overrides it.
-	FloatDefaultScoreTimeout = 5 * time.Minute
+	FloatDefaultScoreTimeout = 10 * time.Minute
 )
 
 // ScoreTimeoutEnv names the per-call scoring timeout (a Go duration).

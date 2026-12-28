@@ -160,3 +160,31 @@ func TestImports(t *testing.T) {
 		t.Fatal("truncated import section accepted")
 	}
 }
+
+func TestMemory64ImportLimits(t *testing.T) {
+	// 2^32 pages needs a u64 LEB; wasm32 must continue rejecting it.
+	limit := []byte{0x80, 0x80, 0x80, 0x80, 0x10}
+	for _, flag := range []byte{0x03, 0x07} {
+		imp := []byte{1, 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', ImportMemory, flag}
+		imp = append(imp, limit...)
+		imp = append(imp, limit...)
+		got, err := Imports(AppendSection(append([]byte{}, Magic...), SecImport, imp))
+		if flag == 0x03 {
+			if err == nil {
+				t.Fatal("wasm32 accepted u64 limits")
+			}
+			continue
+		}
+		if err != nil || len(got) != 1 || !got[0].Memory64 || !got[0].Shared || got[0].Limits.Min != 1<<32 {
+			t.Fatalf("memory64: %+v %v", got, err)
+		}
+	}
+	if _, err := ParseMemory(append([]byte{1, 0}, limit...)); err == nil {
+		t.Fatal("defined wasm32 memory accepted u64 limits")
+	}
+	for _, b := range [][]byte{{0x80}, {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2}} {
+		if _, _, err := ReadU64(b, 0); err == nil {
+			t.Fatal("invalid u64 LEB accepted")
+		}
+	}
+}

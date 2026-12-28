@@ -44,7 +44,7 @@ func NewLoRARuntime(ctx context.Context, f *Foundation, pkg []byte, wantClass st
 	if _, err := f.acquireAdapter(ctx, env, rt); err != nil {
 		return nil, fmt.Errorf("wasm/runtime: lora adapter: %w", err)
 	}
-	f.releaseAdapter(env, rt)
+	f.releaseAdapter(env, rt.hash)
 	return rt, nil
 }
 
@@ -80,19 +80,25 @@ func (r *LoRARuntime) MemoryBytes() uint64 {
 	return uint64(len(r.adapter.Raw)) + r.GuestBytes()
 }
 
-// GuestBytes is what the adapter holds in an engine instance while resident:
-// its tensors zero-padded to R_MAX (the per-score clone is transient).
+// GuestBytes is what the adapter holds in the ABI-4 engine while resident:
+// only its trained targets at true rank (SIMD-packed to NR=8) plus rel_A for query/key.
 func (r *LoRARuntime) GuestBytes() uint64 {
 	if r == nil || r.adapter == nil {
 		return 0
 	}
 	sp := r.f.spec
+	rank := uint64(r.adapter.Header.Rank)
+	rankPad := (rank + 7) &^ 7
 	var n uint64
 	for _, t := range r.adapter.Header.TargetModules {
 		d := sp.Targets[t]
-		n += uint64(sp.NumLayers) * uint64(d[0]+d[1]) * uint64(sp.RMax)
+		outPad := (uint64(d[1]) + 7) &^ 7
+		n += uint64(sp.NumLayers) * (uint64(d[0])*rankPad + rank*outPad)
+		if t == "attn.query" || t == "attn.key" {
+			n += uint64(sp.NumLayers) * 512 * rank
+		}
 	}
-	n += uint64(sp.HiddenSize*sp.HeadClasses + sp.HeadClasses + 1)
+	n += uint64(sp.HiddenSize*sp.HeadClasses + sp.HeadClasses)
 	return 4 * n
 }
 
@@ -110,28 +116,46 @@ func (r *LoRARuntime) Identity() ScoreIdentity {
 // ScoreTokens scores ids (truncated to MaxTokens) on the
 // foundation and returns the exact f32 bits.
 func (r *LoRARuntime) ScoreTokens(ctx context.Context, ids []int64) (ModelScore, error) {
+	out, err := r.ScoreTokensBatch(ctx, [][]int64{ids})
+	if err != nil {
+		return ModelScore{}, err
+	}
+	return out[0], nil
+}
+
+// ScoreTokensBatch scores seqs (each truncated to MaxTokens) in one ragged batch on the
+// foundation, returning exact 0-ULP-identical f32 bits to individual ScoreTokens calls.
+func (r *LoRARuntime) ScoreTokensBatch(ctx context.Context, seqs [][]int64) ([]ModelScore, error) {
 	if r == nil || r.adapter == nil {
-		return ModelScore{}, fmt.Errorf("wasm/runtime: lora adapter is not loaded")
+		return nil, fmt.Errorf("wasm/runtime: lora adapter is not loaded")
 	}
 	r.mu.Lock()
 	closed := r.closed
 	r.mu.Unlock()
 	if closed {
-		return ModelScore{}, fmt.Errorf("wasm/runtime: lora adapter is closed")
+		return nil, fmt.Errorf("wasm/runtime: lora adapter is closed")
 	}
-	if len(ids) == 0 {
-		return ModelScore{}, fmt.Errorf("wasm/runtime: score called with no tokens — the text was not tokenised")
+	if len(seqs) == 0 {
+		return nil, nil
 	}
-	for i, id := range ids {
-		if id < 0 {
-			return ModelScore{}, fmt.Errorf("wasm/runtime: token %d is negative (%d)", i, id)
+	maxTok := r.MaxTokens()
+	trunc := make([][]int64, len(seqs))
+	for si, ids := range seqs {
+		if len(ids) == 0 {
+			return nil, fmt.Errorf("wasm/runtime: score called with no tokens at seq %d — the text was not tokenised", si)
 		}
+		for ti, id := range ids {
+			if id < 0 {
+				return nil, fmt.Errorf("wasm/runtime: seq %d token %d is negative (%d)", si, ti, id)
+			}
+		}
+		trunc[si] = TruncateTokens(ids, maxTok)
 	}
-	ids = TruncateTokens(ids, r.MaxTokens())
-	return r.f.score(ctx, r, ids)
+	return r.f.scoreBatch(ctx, r, trunc)
 }
 
-// Close unloads the adapter from the shared environment. Idempotent.
+// Close marks this handle closed without eagerly unloading its wasm_hash from the
+// foundation's permanent resident cache (LRU eviction bounds guest memory instead).
 func (r *LoRARuntime) Close(ctx context.Context) error {
 	if r == nil {
 		return nil
@@ -140,7 +164,6 @@ func (r *LoRARuntime) Close(ctx context.Context) error {
 		r.mu.Lock()
 		r.closed = true
 		r.mu.Unlock()
-		r.f.unload(r)
 	})
 	return nil
 }

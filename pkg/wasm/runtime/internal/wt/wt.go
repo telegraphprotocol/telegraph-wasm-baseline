@@ -47,10 +47,11 @@ func takeErr(p *C.char) error {
 // epoch interruption on, no fuel).
 type Engine struct{ p *C.wasm_engine_t }
 
-// NewEngine builds the engine. maxWasmStack 0 keeps Wasmtime's default.
-func NewEngine(maxWasmStack int) (*Engine, error) {
+// NewEngine builds the engine. maxWasmStack 0 keeps Wasmtime's default. memReservation 0
+// keeps Wasmtime's default; set it for Memory64 so virtual address space is reserved once.
+func NewEngine(maxWasmStack int, memReservation uint64) (*Engine, error) {
 	var err *C.char
-	p := C.tg_engine_new(C.size_t(maxWasmStack), &err)
+	p := C.tg_engine_new(C.size_t(maxWasmStack), C.uint64_t(memReservation), &err)
 	if p == nil {
 		return nil, takeErr(err)
 	}
@@ -98,9 +99,9 @@ func (m *Module) Close() {
 type SharedMemory struct{ p *C.wasmtime_sharedmemory_t }
 
 // NewSharedMemory creates a shared memory of minPages, growable to maxPages (the hard cap).
-func NewSharedMemory(e *Engine, minPages, maxPages uint64) (*SharedMemory, error) {
+func NewSharedMemory(e *Engine, minPages, maxPages uint64, is64 bool) (*SharedMemory, error) {
 	var err *C.char
-	p := C.tg_sharedmemory_new(e.p, C.uint64_t(minPages), C.uint64_t(maxPages), &err)
+	p := C.tg_sharedmemory_new(e.p, C.uint64_t(minPages), C.uint64_t(maxPages), C.bool(is64), &err)
 	if p == nil {
 		return nil, takeErr(err)
 	}
@@ -281,6 +282,36 @@ func (s *Store) Call(name string, args ...int32) error {
 	var err *C.char
 	var exit, trap C.int
 	if C.tg_call(s.p, &s.inst, cn, C.int(len(args)), C.int32_t(a[0]), C.int32_t(a[1]), &err, &exit, &trap) != 0 {
+		ce := &CallError{ExitCode: int(exit), TrapCode: int(trap)}
+		ce.Msg = takeErr(err).Error()
+		return ce
+	}
+	return nil
+}
+
+// SetGlobalI64 sets a mutable exported i64 global (e.g. __stack_pointer on wasm64).
+func (s *Store) SetGlobalI64(name string, val int64) error {
+	cn := C.CString(name)
+	defer C.free(unsafe.Pointer(cn))
+	var err *C.char
+	if C.tg_set_global_i64(s.p, &s.inst, cn, C.int64_t(val), &err) != 0 {
+		return takeErr(err)
+	}
+	return nil
+}
+
+// CallI64 calls an export taking one i64 argument (no results). If optional is true and the
+// export is absent, CallI64 succeeds as a no-op.
+func (s *Store) CallI64(name string, arg int64, optional bool) error {
+	cn := C.CString(name)
+	defer C.free(unsafe.Pointer(cn))
+	var err *C.char
+	var exit, trap C.int
+	opt := C.int(0)
+	if optional {
+		opt = 1
+	}
+	if C.tg_call_i64(s.p, &s.inst, cn, C.int64_t(arg), opt, &err, &exit, &trap) != 0 {
 		ce := &CallError{ExitCode: int(exit), TrapCode: int(trap)}
 		ce.Msg = takeErr(err).Error()
 		return ce
